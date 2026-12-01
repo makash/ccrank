@@ -520,96 +520,6 @@ func TestParsePublicDailyLeaderboardRows(t *testing.T) {
 	}
 }
 
-func TestLoadAntigravityUsageEntriesBuildsEstimatedDailyRows(t *testing.T) {
-	oldLocal := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = oldLocal })
-
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	settingsDir := filepath.Join(home, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(settingsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(settingsDir, "settings.json"), []byte(`{"model":"Gemini 3.5 Flash (High)"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	transcriptDir := filepath.Join(settingsDir, "brain", "session-a", ".system_generated", "logs")
-	if err := os.MkdirAll(transcriptDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	lines := []map[string]any{
-		{
-			"source":     "USER_EXPLICIT",
-			"type":       "USER_INPUT",
-			"status":     "DONE",
-			"created_at": "2026-05-21T08:00:00Z",
-			"content":    "aaaaaaaa",
-		},
-		{
-			"source":     "MODEL",
-			"type":       "PLANNER_RESPONSE",
-			"status":     "DONE",
-			"created_at": "2026-05-21T08:00:01Z",
-			"content":    "bbbbbbbb",
-			"thinking":   "cccc",
-		},
-		{
-			"source":     "MODEL",
-			"type":       "VIEW_FILE",
-			"status":     "DONE",
-			"created_at": "2026-05-21T08:00:02Z",
-			"content":    "dddddddddddddddddddd",
-		},
-		{
-			"source":     "MODEL",
-			"type":       "RUN_COMMAND",
-			"status":     "RUNNING",
-			"created_at": "2026-05-21T08:00:03Z",
-			"content":    "eeeeeeeeeeeeeeeeeeee",
-		},
-	}
-	var transcript []byte
-	for _, line := range lines {
-		encoded, err := json.Marshal(line)
-		if err != nil {
-			t.Fatal(err)
-		}
-		transcript = append(transcript, encoded...)
-		transcript = append(transcript, '\n')
-	}
-	if err := os.WriteFile(filepath.Join(transcriptDir, "transcript.jsonl"), transcript, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	entries, err := loadAntigravityUsageEntries()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 entry, got %d", len(entries))
-	}
-	entry := entries[0]
-	if entry["date"] != "2026-05-21" {
-		t.Fatalf("date = %v", entry["date"])
-	}
-	if got := numberValue(entry["inputTokens"]); got != 7 {
-		t.Fatalf("inputTokens = %v", got)
-	}
-	if got := numberValue(entry["outputTokens"]); got != 3 {
-		t.Fatalf("outputTokens = %v", got)
-	}
-	if got := numberValue(entry["totalTokens"]); got != 10 {
-		t.Fatalf("totalTokens = %v", got)
-	}
-	models, ok := entry["modelsUsed"].([]string)
-	if !ok || len(models) != 1 || models[0] != "gemini-3-5-flash-high-antigravity-estimate" {
-		t.Fatalf("modelsUsed = %#v", entry["modelsUsed"])
-	}
-}
-
 func TestLoadKimiUsageEntriesAggregatesTurnsAndDeduplicatesMigratedSessions(t *testing.T) {
 	oldLocal := time.Local
 	time.Local = time.UTC
@@ -1090,7 +1000,12 @@ func TestUnheldDedicatedAgentDetection(t *testing.T) {
 		{"codex-nightly", platformCodex}, // future codex-* names must fail loud
 		{"gemini", ""},                   // unrelated agent
 		{"hermes", ""},                   // unrelated agent
-		{"antigravity", ""},              // unrelated agent
+		{"antigravity", ""},              // already held out
+		{"Antigravity", ""},              // held out, case-insensitive
+		{"antigravity-cli", platformAgy}, // future antigravity-* names must fail loud
+		{"agy", ""},                      // already held out
+		{"AGY", ""},                      // held out, case-insensitive
+		{"agy-cli", platformAgy},         // future agy-* names must fail loud
 		{"", ""},                         // blank slice name
 		{"cursor", ""},                   // already held out
 		{"CURSOR", ""},                   // held out, case-insensitive
@@ -1317,16 +1232,16 @@ func assertServerConsistentTotal(t *testing.T, row map[string]any) {
 	}
 }
 
-// ccusage's Antigravity slices report a total above the sum of the token fields
+// Some combined ccusage slices report a total above the sum of the token fields
 // they expose (extra tokens with no field of their own). Copying that total made
-// Antigravity-dominated days fail the server's consistency check.
+// those days fail the server's consistency check.
 func TestCombinedRebuildFoldsUnexplainedSliceTokensIntoOutput(t *testing.T) {
 	report := []byte(`{"daily":[
 		{"period":"2026-07-01","agents":[
-			{"agent":"antigravity","inputTokens":1000,"outputTokens":200,"cacheCreationTokens":0,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5},
+			{"agent":"hermes","inputTokens":1000,"outputTokens":200,"cacheCreationTokens":0,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5},
 			{"agent":"codex","inputTokens":50,"outputTokens":50,"cacheReadTokens":900,"totalTokens":1000,"totalCost":0.1}]},
 		{"period":"2026-07-02","agents":[
-			{"agent":"antigravity","inputTokens":100,"outputTokens":20,"cacheReadTokens":880,"totalTokens":1019,"totalCost":0.05},
+			{"agent":"hermes","inputTokens":100,"outputTokens":20,"cacheReadTokens":880,"totalTokens":1019,"totalCost":0.05},
 			{"agent":"claude","inputTokens":10,"outputTokens":5,"cacheCreationTokens":5,"cacheReadTokens":980,"totalTokens":1000,"totalCost":0.2}]}
 	]}`)
 	_, entries, err := parseCcusageReport(report)
@@ -1462,73 +1377,25 @@ func TestCombinedRebuildHoldsOutZCode(t *testing.T) {
 	}
 }
 
-func TestCcusageAntigravityDates(t *testing.T) {
-	_, raw, err := parseCcusageReport([]byte(`{"daily":[
-		{"period":"2026-07-01","agents":[{"agent":"antigravity","inputTokens":1,"totalTokens":1},{"agent":"codex","totalTokens":5}]},
-		{"period":"2026-07-02","agents":[{"agent":"antigravity","inputTokens":0,"totalTokens":0}]},
-		{"period":"2026-07-03","agents":[{"agent":"claude","inputTokens":1,"totalTokens":1}]},
-		{"period":"2026-07-04","agents":[{"agent":"antigravity","inputTokens":1000,"outputTokens":100,"cacheReadTokens":800,"totalTokens":1100}]}
-	]}`))
+// Combined rebuild holds out both antigravity and agy slices so dedicated agy
+// uploads are never double-counted in the combined bucket.
+func TestCombinedRebuildHoldsOutAntigravityAndAgy(t *testing.T) {
+	report := []byte(`{"daily":[
+		{"period":"2026-11-30","agents":[
+			{"agent":"claude","inputTokens":100,"outputTokens":10,"cacheReadTokens":400,"totalTokens":510,"totalCost":1},
+			{"agent":"antigravity","inputTokens":1000,"outputTokens":200,"cacheReadTokens":8800,"totalTokens":10000,"totalCost":0.5},
+			{"agent":"agy","inputTokens":500,"outputTokens":50,"cacheReadTokens":1000,"totalTokens":1550,"totalCost":0.2}]}
+	]}`)
+	_, entries, err := parseCcusageReport(report)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := ccusageAntigravityDates(raw)
-	// 07-04's slice is skipped as incoherent (overlapping fields), so the
-	// transcript estimate must remain the fallback for that date.
-	if len(got) != 1 || !got["2026-07-01"] {
-		t.Fatalf("antigravity dates = %#v, want only 2026-07-01", got)
-	}
-}
-
-func writeAntigravityTranscript(t *testing.T, home, date string, chars int) {
-	t.Helper()
-	path := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "sess-"+date, ".system_generated", "logs", "transcript.jsonl")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	line, err := json.Marshal(map[string]any{
-		"source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-		"created_at": date + "T09:00:00Z", "content": strings.Repeat("x", chars),
-	})
+	combined, err := rebuildCombinedEntries(entries)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("antigravity and agy must be held out without blocking combined usage, got %v", err)
 	}
-	if err := os.WriteFile(path, append(line, '\n'), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// ccusage imports Antigravity natively; ccrank's transcript estimate covers the
-// same sessions, so it must not be added on dates ccusage already reports, but
-// stays as a fallback for dates ccusage does not.
-func TestAntigravityTranscriptEstimateOnlyFillsDatesCcusageMisses(t *testing.T) {
-	oldLocal := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = oldLocal })
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	writeAntigravityTranscript(t, home, "2026-07-01", 400) // 100 estimated tokens
-	writeAntigravityTranscript(t, home, "2026-07-05", 800) // 200 estimated tokens
-
-	newEntries := func() []map[string]any {
-		return []map[string]any{{
-			"date": "2026-07-01", "inputTokens": 1000.0, "outputTokens": 0.0,
-			"cacheCreationTokens": 0.0, "cacheReadTokens": 0.0, "totalTokens": 1000.0,
-		}}
-	}
-	report := map[string]any{"daily": []map[string]any{}}
-
-	covered := loadLocalUsageEntries(newEntries(), report, map[string]bool{"2026-07-01": true})
-	if len(covered) != 2 || numberValue(covered[0]["totalTokens"]) != 1000 {
-		t.Fatalf("covered date must keep ccusage's total untouched, got %#v", covered)
-	}
-	if usageDate(covered[1]) != "2026-07-05" || numberValue(covered[1]["totalTokens"]) != 200 {
-		t.Fatalf("a date ccusage misses must still get the estimate, got %#v", covered)
-	}
-
-	uncovered := loadLocalUsageEntries(newEntries(), report, nil)
-	if numberValue(uncovered[0]["totalTokens"]) != 1100 {
-		t.Fatalf("without ccusage coverage the estimate is added, got %#v", uncovered[0])
+	if len(combined) != 1 || numberValue(combined[0]["totalTokens"]) != 510 {
+		t.Fatalf("combined entries = %#v, want only Claude's 510 tokens", combined)
 	}
 }
 
@@ -1610,11 +1477,11 @@ func TestCodexRowCountsCachedInputTokens(t *testing.T) {
 	assertServerConsistentTotal(t, wire.Daily[0])
 }
 
-// The Antigravity transcript estimator is merged into combined rows afterwards;
-// it adds the same amount to a row's total and its components.
-func TestCombinedRowStaysConsistentAfterAntigravityTranscriptMerge(t *testing.T) {
+// Merging extra combined-shaped entries keeps totalTokens consistent with its
+// components.
+func TestCombinedRowStaysConsistentAfterEntryMerge(t *testing.T) {
 	report := []byte(`{"daily":[{"period":"2026-07-01","agents":[
-		{"agent":"antigravity","inputTokens":1000,"outputTokens":200,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5}]}]}`)
+		{"agent":"hermes","inputTokens":1000,"outputTokens":200,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5}]}]}`)
 	_, entries, err := parseCcusageReport(report)
 	if err != nil {
 		t.Fatal(err)
@@ -1623,11 +1490,11 @@ func TestCombinedRowStaysConsistentAfterAntigravityTranscriptMerge(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	estimate := []map[string]any{{
+	extra := []map[string]any{{
 		"date": "2026-07-01", "inputTokens": 73.0, "outputTokens": 13.0,
 		"cacheCreationTokens": 0.0, "cacheReadTokens": 0.0, "totalTokens": 86.0,
 	}}
-	merged := mergeUsageEntries(combined, estimate)
+	merged := mergeUsageEntries(combined, extra)
 	if len(merged) != 1 {
 		t.Fatalf("merged entries = %#v", merged)
 	}
@@ -1638,16 +1505,16 @@ func TestCombinedRowStaysConsistentAfterAntigravityTranscriptMerge(t *testing.T)
 }
 
 // The rows that actually go on the wire, not just the in-memory entries, must
-// pass the server's total check, including an Antigravity-only first row of the
-// day and the full-history batch a run with no cache offers.
+// pass the server's total check, including a Hermes-only row and the
+// full-history batch a run with no cache offers.
 func TestCombinedUploadPayloadPassesServerTotalCheck(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	report := []byte(`{"daily":[
 		{"period":"2026-06-30","agents":[{"agent":"codex","inputTokens":5,"outputTokens":5,"totalTokens":10}]},
 		{"period":"2026-07-01","agents":[
-			{"agent":"antigravity","inputTokens":1000,"outputTokens":200,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5}]},
+			{"agent":"hermes","inputTokens":1000,"outputTokens":200,"cacheReadTokens":8800,"totalTokens":10190,"totalCost":0.5}]},
 		{"period":"2026-09-29","agents":[
-			{"agent":"antigravity","inputTokens":50,"outputTokens":10,"cacheReadTokens":40,"totalTokens":101,"totalCost":0.01}]}
+			{"agent":"hermes","inputTokens":50,"outputTokens":10,"cacheReadTokens":40,"totalTokens":101,"totalCost":0.01}]}
 	]}`)
 	parsed, entries, err := parseCcusageReport(report)
 	if err != nil {
@@ -2339,22 +2206,25 @@ func TestPiDayRowIsServerConsistentWhenTinyRecordsDrift(t *testing.T) {
 	assertServerConsistentTotal(t, entries[0])
 }
 
-// The shipped wiring, not just the pieces: runCcusage must hand ccusage's own
-// Antigravity dates to loadLocalUsageEntries so the transcript estimate is not
-// added on top of them. A fake npx serves the ccusage output.
-func TestRunCcusageDoesNotDoubleCountAntigravityWhereCcusageReportsIt(t *testing.T) {
+// The shipped wiring: runCcusage must not fold local Antigravity transcripts or
+// ccusage antigravity slices into the combined upload, because Antigravity now
+// uploads under its own dedicated agy platform.
+func TestRunCcusageDoesNotFoldAntigravityIntoCombined(t *testing.T) {
 	oldLocal := time.Local
 	time.Local = time.UTC
 	t.Cleanup(func() { time.Local = oldLocal })
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	writeAntigravityTranscript(t, home, "2026-07-01", 400) // would add 100 estimated tokens
+	writeAgyTranscript(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain"), "sess-1", []string{
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T09:00:00Z","model":"gemini-4-neon-high","input_tokens":500,"output_tokens":100}`,
+	})
 
 	bin := t.TempDir()
 	fixture := filepath.Join(bin, "ccusage.json")
-	if err := os.WriteFile(fixture, []byte(`{"daily":[{"period":"2026-07-01","agents":[
-		{"agent":"antigravity","inputTokens":1000,"outputTokens":0,"cacheReadTokens":0,"totalTokens":1000,"totalCost":0.5}]}]}`), 0o644); err != nil {
+	if err := os.WriteFile(fixture, []byte(`{"daily":[{"period":"2026-11-30","agents":[
+		{"agent":"claude","inputTokens":100,"outputTokens":20,"cacheReadTokens":880,"totalTokens":1000,"totalCost":0.5},
+		{"agent":"antigravity","inputTokens":2000,"outputTokens":100,"cacheReadTokens":0,"totalTokens":2100,"totalCost":0.5}]}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "npx"), []byte("#!/bin/sh\ncat "+fixture+"\n"), 0o755); err != nil {
@@ -2376,7 +2246,7 @@ func TestRunCcusageDoesNotDoubleCountAntigravityWhereCcusageReportsIt(t *testing
 		t.Fatalf("wire rows = %#v", wire.Daily)
 	}
 	if got := numberValue(wire.Daily[0]["totalTokens"]); got != 1000 {
-		t.Fatalf("totalTokens = %v, want ccusage's 1000 with no transcript estimate on top", got)
+		t.Fatalf("totalTokens = %v, want only Claude's 1000 (no antigravity slice or local transcript)", got)
 	}
 }
 

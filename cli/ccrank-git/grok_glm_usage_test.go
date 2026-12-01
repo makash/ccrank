@@ -455,7 +455,7 @@ func TestLegacyServersNeverReceiveANewPlatform(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	supported := resolveSupportedPlatforms(server.URL, "test-token")
-	for _, platform := range []string{platformGrok, platformGLM, platformPi, platformCursor} {
+	for _, platform := range []string{platformGrok, platformGLM, platformPi, platformCursor, platformMuse, platformAgy} {
 		if supported[platform] {
 			t.Errorf("%q must be held back from a legacy server", platform)
 		}
@@ -468,7 +468,7 @@ func TestLegacyServersNeverReceiveANewPlatform(t *testing.T) {
 		}
 	}
 
-	for _, platform := range []string{platformGrok, platformGLM, platformPi, platformCursor} {
+	for _, platform := range []string{platformGrok, platformGLM, platformPi, platformCursor, platformMuse, platformAgy} {
 		today := uploadDedicatedPlatform(dedicatedPlatformUpload{
 			BaseURL: server.URL, Token: "test-token", Machine: "rig",
 			Platform: platform, Label: platform, Supported: supported,
@@ -504,7 +504,7 @@ func TestUnreadableLocalSessionsDoNotFailTheCombinedUpload(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(transcript, 0o644) })
 
-	if _, err := loadAntigravityUsageEntries(); err != nil {
+	if _, err := loadAgyUsageEntries(); err != nil {
 		t.Fatalf("unreadable transcript must be skipped, got %v", err)
 	}
 

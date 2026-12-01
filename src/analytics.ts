@@ -1,7 +1,7 @@
 import { escapeHtml, formatCost, formatTokens, type User } from './utils';
 import { layout } from './html';
 
-const PLATFORM_ORDER = ['claude', 'codex', 'kimi', 'grok', 'glm', 'pi', 'opencode', 'cursor', 'muse'];
+const PLATFORM_ORDER = ['claude', 'codex', 'kimi', 'grok', 'glm', 'pi', 'opencode', 'cursor', 'muse', 'agy'];
 
 const PLATFORM_COLORS: Record<string, { hex: string; label: string }> = {
   claude: { hex: '#c084fc', label: 'Claude Code' },
@@ -13,6 +13,7 @@ const PLATFORM_COLORS: Record<string, { hex: string; label: string }> = {
   opencode: { hex: '#fb923c', label: 'OpenCode' },
   cursor: { hex: '#818cf8', label: 'Cursor' },
   muse: { hex: '#e879f9', label: 'Muse Code' },
+  agy: { hex: '#60a5fa', label: 'Antigravity' },
 };
 
 const LINE_COLORS = ['#a78bfa', '#34d399', '#38bdf8', '#fbbf24'];

@@ -182,7 +182,7 @@ func main() {
 	// Upload combined coding-agent usage from ccusage (Claude Code + Hermes + other agents).
 	// ccrank production currently treats this as the legacy Claude bucket, so keep
 	// the payload combined to avoid replacing old all-agent rows with narrower data.
-	fmt.Println("Checking combined Claude Code + Hermes + Antigravity usage...")
+	fmt.Println("Checking combined Claude Code + Hermes usage...")
 	pending, localToday, ccusageRaw, err := runCcusage()
 	usageErr := err
 	if err != nil {
@@ -199,8 +199,6 @@ func main() {
 			fmt.Println("  Combined usage: upload complete")
 		}
 	}
-
-	fmt.Println("  Gemini Antigravity: included from local transcripts when present")
 
 	if usageErr != nil && shouldPrintCcusageHelp(usageErr) {
 		printCcusageHelp()
@@ -290,6 +288,15 @@ func main() {
 		Supported: supported, Run: runMuseUsage,
 	})
 
+	// Antigravity (agy) records exact per-step token counters in local
+	// transcript.jsonl logs. Contributor/plan logs carry no pricing, so usage is token-only.
+	agyToday := uploadDedicatedPlatform(dedicatedPlatformUpload{
+		BaseURL: *urlFlag, Token: *tokenFlag, Machine: machine,
+		Platform: platformAgy, Label: "Antigravity (AGY)",
+		Checking:  "Checking Antigravity (agy) usage from local transcripts...",
+		Supported: supported, Run: runAgyUsage,
+	})
+
 	localToday = combineUsageSnapshots(localToday, codexToday)
 	localToday = combineUsageSnapshots(localToday, kimiToday)
 	localToday = combineUsageSnapshots(localToday, grokToday)
@@ -298,6 +305,7 @@ func main() {
 	localToday = combineUsageSnapshots(localToday, piToday)
 	localToday = combineUsageSnapshots(localToday, cursorToday)
 	localToday = combineUsageSnapshots(localToday, museToday)
+	localToday = combineUsageSnapshots(localToday, agyToday)
 	if localToday != nil {
 		if err := printDailyUsageComparison(*urlFlag, *tokenFlag, *localToday); err != nil {
 			fmt.Fprintln(os.Stderr, "  Daily leaderboard check: skipped -", err.Error())
@@ -500,38 +508,20 @@ func runCcusage() (*pendingUsageUpload, *UsageSnapshot, []map[string]any, error)
 	cmd := exec.Command("npx", "ccusage@latest", "daily", "--json", "--by-agent")
 	out, err := cmd.Output()
 	if err != nil {
-		report := map[string]any{"daily": []map[string]any{}}
-		entries := loadLocalUsageEntries(nil, report, nil)
-		if len(entries) == 0 {
-			return nil, nil, nil, errors.New("no combined usage data found (is Node installed?)")
-		}
-		localToday := usageSnapshotForDate(entries, time.Now().Format("2006-01-02"))
-		pending, err := prepareUsageUpload(report, entries, "combined", "no higher combined usage rows found")
-		if err != nil {
-			return nil, localToday, nil, err
-		}
-		return pending, localToday, nil, nil
+		return nil, nil, nil, errors.New("no combined usage data found (is Node installed?)")
 	}
 	report, raw, parseErr := parseCcusageReport(out)
-	entries := raw
 	if parseErr != nil {
-		report = map[string]any{"daily": []map[string]any{}}
-		entries = nil
-	} else {
-		var rebuildErr error
-		entries, rebuildErr = rebuildCombinedEntries(entries)
-		if rebuildErr != nil {
-			return nil, nil, nil, rebuildErr
-		}
-		if extras := zcodeNotUploadedAsGLM(raw); len(extras) > 0 {
-			entries = mergeUsageEntries(entries, extras)
-		}
-		setReportEntries(report, entries)
-	}
-	entries = loadLocalUsageEntries(entries, report, ccusageAntigravityDates(raw))
-	if len(entries) == 0 && parseErr != nil {
 		return nil, nil, nil, parseErr
 	}
+	entries, rebuildErr := rebuildCombinedEntries(raw)
+	if rebuildErr != nil {
+		return nil, nil, nil, rebuildErr
+	}
+	if extras := zcodeNotUploadedAsGLM(raw); len(extras) > 0 {
+		entries = mergeUsageEntries(entries, extras)
+	}
+	setReportEntries(report, entries)
 	localToday := usageSnapshotForDate(entries, time.Now().Format("2006-01-02"))
 	pending, err := prepareUsageUpload(report, entries, "combined", "no higher combined usage rows found")
 	if err != nil {
@@ -624,75 +614,45 @@ func runCodexUsageFromEntries(raw []map[string]any) (*pendingUsageUpload, *Usage
 }
 
 func parseCcusageReportWithLocalExtras(out []byte) (map[string]any, []map[string]any, error) {
-	report, entries, err := parseCcusageReport(out)
-	var covered map[string]bool
+	report, raw, err := parseCcusageReport(out)
 	if err != nil {
-		report = map[string]any{"daily": []map[string]any{}}
-		entries = nil
-	} else {
-		covered = ccusageAntigravityDates(entries)
-		raw := entries
-		entries, err = rebuildCombinedEntries(entries)
-		if err != nil {
-			return nil, nil, err
-		}
-		if extras := zcodeNotUploadedAsGLM(raw); len(extras) > 0 {
-			entries = mergeUsageEntries(entries, extras)
-		}
-		setReportEntries(report, entries)
-	}
-
-	entries = loadLocalUsageEntries(entries, report, covered)
-	if len(entries) == 0 && err != nil {
 		return nil, nil, err
 	}
+	entries, err := rebuildCombinedEntries(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if extras := zcodeNotUploadedAsGLM(raw); len(extras) > 0 {
+		entries = mergeUsageEntries(entries, extras)
+	}
+	setReportEntries(report, entries)
 	return report, entries, nil
 }
 
-// loadLocalUsageEntries folds in agents ccusage cannot see. Pi is deliberately
-// absent: ccusage imports it natively now, and ccrank uploads it under its own
-// platform, so merging it here would count every Pi session twice. Antigravity
-// is imported natively by ccusage too, so the transcript estimate is only a
-// fallback: dates in ccusageCovered (ones ccusage already reports an
-// antigravity slice for) are skipped rather than counted twice.
-func loadLocalUsageEntries(entries []map[string]any, report map[string]any, ccusageCovered map[string]bool) []map[string]any {
-	antigravityEntries, err := loadAntigravityUsageEntries()
-	if err != nil {
-		// Tolerate unreadable transcripts: they are skipped with a warning
-		// rather than failing the run. The combined upload always max-merges
-		// server-side, so a partial local view can never lower a row.
-		fmt.Fprintln(os.Stderr, "  Gemini Antigravity: skipped -", err.Error())
-		return entries
-	}
-	antigravityEntries = withoutCoveredDates(antigravityEntries, ccusageCovered)
-	if len(antigravityEntries) > 0 {
-		entries = mergeUsageEntries(entries, antigravityEntries)
-		setReportEntries(report, entries)
-	}
-	return entries
-}
-
-// ccusage imports Pi and Kimi natively, and ccrank uploads both under their own
-// platform. Holding them out of the combined bucket keeps usage a dedicated
-// importer already reports from being counted twice. "zcode" is ccusage's name
-// for Z Code, whose rollout files ccrank already uploads as the GLM platform
-// (the name does not start with "glm", so unheldDedicatedAgent cannot catch it).
+// ccusage imports Pi, Kimi, Codex, and Antigravity natively, and ccrank
+// uploads each under its own platform. Holding them out of the combined bucket
+// keeps usage a dedicated importer already reports from being counted twice.
+// "zcode" is ccusage's name for Z Code, whose rollout files ccrank already
+// uploads as the GLM platform (the name does not start with "glm", so
+// unheldDedicatedAgent cannot catch it).
 var ccusageDedicatedAgents = map[string]bool{
-	"pi":       true,
-	"kimi":     true,
-	"opencode": true,
-	"grok":     true,
-	"glm":      true,
-	"zcode":    true,
-	"cursor":   true,
-	"codex":    true,
-	"muse":     true,
+	"pi":          true,
+	"kimi":        true,
+	"opencode":    true,
+	"grok":        true,
+	"glm":         true,
+	"zcode":       true,
+	"cursor":      true,
+	"codex":       true,
+	"muse":        true,
+	"agy":         true,
+	"antigravity": true,
 }
 
 // dedicatedPlatformNames lists every platform ccrank ranks on its own. If
 // ccusage ever ships a native importer for one of these, its per-agent slices
 // would double-count unless the agent joins ccusageDedicatedAgents.
-var dedicatedPlatformNames = []string{platformPi, platformKimi, platformGrok, platformGLM, platformOpenCode, platformCursor, platformCodex, platformMuse}
+var dedicatedPlatformNames = []string{platformPi, platformKimi, platformGrok, platformGLM, platformOpenCode, platformCursor, platformCodex, platformMuse, platformAgy}
 
 // unheldDedicatedAgent reports which dedicated platform an agent name looks
 // like when that agent is not held out of the combined bucket. An empty result
@@ -701,6 +661,9 @@ func unheldDedicatedAgent(agent string) string {
 	name := strings.ToLower(strings.TrimSpace(agent))
 	if ccusageDedicatedAgents[name] {
 		return ""
+	}
+	if strings.HasPrefix(name, "antigravity") {
+		return platformAgy
 	}
 	for _, platform := range dedicatedPlatformNames {
 		if strings.HasPrefix(name, platform) {
@@ -908,42 +871,6 @@ func warnUnexplainedSlice(date string, agent map[string]any) {
 		agent["agent"], date, numberValue(agent["totalTokens"]), sliceComponentSum(agent))
 }
 
-const ccusageAntigravityAgent = "antigravity"
-
-// ccusageAntigravityDates lists the dates whose pre-rebuild ccusage row has an
-// antigravity slice with usage. ccusage imports Antigravity natively now, so
-// ccrank's own transcript estimate for those dates would count the same
-// sessions a second time (and the server never lowers a row once uploaded).
-func ccusageAntigravityDates(raw []map[string]any) map[string]bool {
-	dates := map[string]bool{}
-	for _, entry := range raw {
-		agents, ok := entry["agents"].([]any)
-		if !ok {
-			continue
-		}
-		date := usageDate(entry)
-		if date == "" {
-			continue
-		}
-		for _, item := range agents {
-			agent, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			name := strings.ToLower(strings.TrimSpace(fmt.Sprint(agent["agent"])))
-			if name != ccusageAntigravityAgent || numberValue(agent["totalTokens"]) <= 0 {
-				continue
-			}
-			// Only a slice that is actually counted covers its date; if it is
-			// skipped the transcript estimate stays as the fallback.
-			if _, _, _, _, verdict := sliceTokens(agent); verdict != sliceSkip {
-				dates[date] = true
-			}
-		}
-	}
-	return dates
-}
-
 const ccusageZCodeAgent = "zcode"
 
 // uncoveredZCodeEntries rebuilds combined-shaped rows from ccusage's zcode
@@ -989,19 +916,6 @@ func zcodeNotUploadedAsGLM(raw []map[string]any) []map[string]any {
 		}
 	}
 	return uncoveredZCodeEntries(raw, covered)
-}
-
-func withoutCoveredDates(entries []map[string]any, covered map[string]bool) []map[string]any {
-	if len(covered) == 0 {
-		return entries
-	}
-	kept := make([]map[string]any, 0, len(entries))
-	for _, entry := range entries {
-		if !covered[usageDate(entry)] {
-			kept = append(kept, entry)
-		}
-	}
-	return kept
 }
 
 // serverConsistentTotal returns reported unchanged while it is within the
@@ -1476,6 +1390,7 @@ const (
 	platformCursor   = "cursor"
 	platformCodex    = "codex"
 	platformMuse     = "muse"
+	platformAgy      = "agy"
 )
 
 func loadPiKimiUsageEntries() ([]map[string]any, error) {
@@ -1853,222 +1768,6 @@ func piUsageDate(raw any) string {
 	return ""
 }
 
-type antigravityTranscriptLine struct {
-	Source    string `json:"source"`
-	Type      string `json:"type"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at"`
-	Content   string `json:"content"`
-	Thinking  string `json:"thinking"`
-}
-
-type antigravityDailyUsage struct {
-	InputChars      int
-	OutputChars     int
-	TranscriptFiles int
-	Steps           int
-}
-
-func loadAntigravityUsageEntries() ([]map[string]any, error) {
-	root, err := antigravityBrainPath()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(root); err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	model := antigravityModelName()
-	byDate := map[string]*antigravityDailyUsage{}
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			// An unreadable transcript must not mark the combined report
-			// incomplete: that downgrades the upload to a max merge, which
-			// would silently discard the corrected, smaller rows this version
-			// uploads after splitting agents into their own platforms.
-			if os.IsPermission(err) {
-				return nil
-			}
-			return err
-		}
-		if d.IsDir() || filepath.Base(path) != "transcript.jsonl" {
-			return nil
-		}
-		if filepath.Base(filepath.Dir(path)) != "logs" {
-			return nil
-		}
-		return readAntigravityTranscript(path, byDate)
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	dates := make([]string, 0, len(byDate))
-	for date := range byDate {
-		dates = append(dates, date)
-	}
-	sort.Strings(dates)
-
-	entries := make([]map[string]any, 0, len(dates))
-	for _, date := range dates {
-		usage := byDate[date]
-		inputTokens := estimateTokensFromChars(usage.InputChars)
-		outputTokens := estimateTokensFromChars(usage.OutputChars)
-		totalTokens := inputTokens + outputTokens
-		if totalTokens == 0 {
-			continue
-		}
-		modelBreakdown := map[string]any{
-			"modelName":               model,
-			"inputTokens":             float64(inputTokens),
-			"outputTokens":            float64(outputTokens),
-			"cacheCreationTokens":     0.0,
-			"cacheReadTokens":         0.0,
-			"totalTokens":             float64(totalTokens),
-			"cost":                    0.0,
-			"estimated":               true,
-			"estimator":               "antigravity-transcript-chars-v1",
-			"transcriptFiles":         usage.TranscriptFiles,
-			"steps":                   usage.Steps,
-			"inputTranscriptChars":    usage.InputChars,
-			"outputTranscriptChars":   usage.OutputChars,
-			"estimatedCharsPerToken":  4,
-			"estimationConservatism":  "lower-bound",
-			"estimationSource":        "local-antigravity-transcript",
-			"estimationGeneratedBy":   "ccrank",
-			"estimationGeneratedFrom": "~/.gemini/antigravity-cli/brain",
-		}
-		entries = append(entries, map[string]any{
-			"date":                     date,
-			"inputTokens":              float64(inputTokens),
-			"outputTokens":             float64(outputTokens),
-			"cacheCreationTokens":      0.0,
-			"cacheReadTokens":          0.0,
-			"totalInputTokens":         float64(inputTokens),
-			"totalOutputTokens":        float64(outputTokens),
-			"totalCacheCreationTokens": 0.0,
-			"totalCacheReadTokens":     0.0,
-			"totalTokens":              float64(totalTokens),
-			"totalCost":                0.0,
-			"totalCostUSD":             0.0,
-			"costUSD":                  0.0,
-			"modelsUsed":               []string{model},
-			"modelBreakdowns":          []map[string]any{modelBreakdown},
-			"estimated":                true,
-			"source":                   "antigravity-local-transcript",
-		})
-	}
-	return entries, nil
-}
-
-func readAntigravityTranscript(path string, byDate map[string]*antigravityDailyUsage) error {
-	file, err := os.Open(path)
-	if err != nil {
-		if os.IsPermission(err) {
-			return nil
-		}
-		return err
-	}
-	defer file.Close()
-
-	seenDates := map[string]bool{}
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var entry antigravityTranscriptLine
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
-		date := antigravityDate(entry.CreatedAt)
-		if date == "" || strings.EqualFold(entry.Status, "RUNNING") {
-			continue
-		}
-		usage := byDate[date]
-		if usage == nil {
-			usage = &antigravityDailyUsage{}
-			byDate[date] = usage
-		}
-		if !seenDates[date] {
-			usage.TranscriptFiles += 1
-			seenDates[date] = true
-		}
-		chars := len([]rune(entry.Content)) + len([]rune(entry.Thinking))
-		if isAntigravityModelOutput(entry) {
-			usage.OutputChars += chars
-		} else {
-			usage.InputChars += chars
-		}
-		usage.Steps += 1
-	}
-	return scanner.Err()
-}
-
-func isAntigravityModelOutput(entry antigravityTranscriptLine) bool {
-	return strings.EqualFold(entry.Source, "MODEL") && strings.EqualFold(entry.Type, "PLANNER_RESPONSE")
-}
-
-func antigravityDate(createdAt string) string {
-	createdAt = strings.TrimSpace(createdAt)
-	if createdAt == "" {
-		return ""
-	}
-	parsed, err := time.Parse(time.RFC3339, createdAt)
-	if err != nil {
-		if len(createdAt) >= 10 {
-			return createdAt[:10]
-		}
-		return ""
-	}
-	return parsed.In(time.Local).Format("2006-01-02")
-}
-
-func estimateTokensFromChars(chars int) int {
-	if chars <= 0 {
-		return 0
-	}
-	return (chars + 3) / 4
-}
-
-func antigravityBrainPath() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".gemini", "antigravity-cli", "brain"), nil
-}
-
-func antigravityModelName() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "gemini-antigravity-estimate"
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
-	if err != nil {
-		return "gemini-antigravity-estimate"
-	}
-	var settings struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return "gemini-antigravity-estimate"
-	}
-	model := slugify(settings.Model)
-	if model == "" || model == "repo" {
-		return "gemini-antigravity-estimate"
-	}
-	if !strings.Contains(model, "gemini") {
-		model = "gemini-" + model
-	}
-	return model + "-antigravity-estimate"
-}
-
 func cloneUsageEntry(entry map[string]any) map[string]any {
 	out := map[string]any{}
 	for key, value := range entry {
@@ -2135,7 +1834,9 @@ func usageTotals(entries []map[string]any) map[string]any {
 // did. Version 5 holds Z Code ("zcode") out of the combined bucket, since it
 // uploads as GLM, and skips the Antigravity transcript estimate on dates ccusage
 // reports itself; both shrink combined rows that older versions counted twice.
-const usageMaximaVersion = 5
+// Version 6 splits Antigravity ("agy" / "antigravity") out of the combined
+// bucket into its own platform.
+const usageMaximaVersion = 6
 
 func loadUsageMaxima(cacheName string) (map[string]map[string]any, error) {
 	path, err := usageMaximaPath(cacheName)
@@ -2161,7 +1862,8 @@ func loadUsageMaxima(cacheName string) (map[string]map[string]any, error) {
 		// splits out Pi, which ccusage began importing natively and ccrank was
 		// merging on top of; version 4 splits out Codex, whose --by-agent
 		// slices ccrank used to fold into combined; version 5 holds zcode out
-		// and stops double-counting Antigravity. Each change shrinks the combined
+		// and stops double-counting Antigravity; version 6 splits Antigravity
+		// ("agy") out of combined. Each change shrinks the combined
 		// bucket, so treat older maxima as empty once and re-offer
 		// every current row; rows higher than the server peak apply, and the
 		// lower corrected rows are silently discarded by the server's
@@ -2225,7 +1927,7 @@ func usageMaximaPath(cacheName string) (string, error) {
 		return "", err
 	}
 	switch cacheName {
-	case "combined", platformKimi, platformGrok, platformGLM, platformPi, platformOpenCode, platformCursor, platformCodex, platformMuse:
+	case "combined", platformKimi, platformGrok, platformGLM, platformPi, platformOpenCode, platformCursor, platformCodex, platformMuse, platformAgy:
 	default:
 		return "", errors.New("invalid usage maxima cache name")
 	}
@@ -2244,6 +1946,7 @@ func printCcusageHelp() {
 	fmt.Fprintln(os.Stderr, "  OpenCode usage is imported automatically from ~/.local/share/opencode/opencode.db.")
 	fmt.Fprintln(os.Stderr, "  Cursor Agent and CLI usage is imported from the signed-in Cursor account.")
 	fmt.Fprintln(os.Stderr, "  Muse Code usage is imported automatically from ~/.local/share/muse/sessions.")
+	fmt.Fprintln(os.Stderr, "  Antigravity (AGY) usage is imported automatically from ~/.gemini/antigravity-cli/brain and ~/.gemini/antigravity/brain.")
 }
 
 // loadSupportedPlatforms asks the leaderboard which platforms it understands.
