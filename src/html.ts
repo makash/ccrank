@@ -18,6 +18,8 @@ import {
   escapeHtml,
 } from './utils';
 import { IMG_RAJAN_MESSAGE, IMG_CLAUDE_BUILDING, IMG_APP_SHARED, IMG_DOMAIN_PURCHASE } from './images';
+import type { ModelAnalyticsBundle } from './models';
+import { dailyModelChart, modelsByPlatformCard, topModelsCard } from './models-ui';
 
 const PLATFORM_META = [
   { key: 'claude', label: 'Claude Code', shortLabel: 'Claude', dot: 'bg-purple-400', text: 'text-purple-300' },
@@ -47,6 +49,7 @@ export function layout(
           <!-- Desktop nav -->
           <div class="hidden md:flex items-center gap-6">
             <a href="/leaderboard" class="text-sm text-gray-300 hover:text-white transition">Leaderboard</a>
+            <a href="/models" class="text-sm text-gray-300 hover:text-white transition">Models</a>
             <a href="/upload" class="text-sm text-purple-300 hover:text-white transition font-medium">Install</a>
             <details class="relative group">
               <summary class="text-sm text-gray-300 hover:text-white transition cursor-pointer list-none">More</summary>
@@ -72,6 +75,7 @@ export function layout(
         <!-- Mobile menu -->
         <div id="mobile-menu" class="hidden md:hidden border-t border-gray-800 px-4 py-3 space-y-2">
           <a href="/leaderboard" class="block text-sm text-gray-300 hover:text-white py-1">Leaderboard</a>
+          <a href="/models" class="block text-sm text-gray-300 hover:text-white py-1">Models</a>
           <a href="/upload" class="block text-sm text-purple-300 hover:text-white py-1 font-medium">Install</a>
           <div class="pt-2 border-t border-gray-800/60">
             <div class="text-xs uppercase tracking-wider text-gray-500 mb-2">More</div>
@@ -95,6 +99,7 @@ export function layout(
           <!-- Desktop nav -->
           <div class="hidden md:flex items-center gap-6">
             <a href="/leaderboard" class="text-sm text-gray-300 hover:text-white transition">Leaderboard</a>
+            <a href="/models" class="text-sm text-gray-300 hover:text-white transition">Models</a>
             <a href="/upload" class="text-sm text-purple-300 hover:text-white transition font-medium">Install</a>
             <details class="relative group">
               <summary class="text-sm text-gray-300 hover:text-white transition cursor-pointer list-none">More</summary>
@@ -114,6 +119,7 @@ export function layout(
         <!-- Mobile menu -->
         <div id="mobile-menu-public" class="hidden md:hidden border-t border-gray-800 px-4 py-3 space-y-2">
           <a href="/leaderboard" class="block text-sm text-gray-300 hover:text-white py-1">Leaderboard</a>
+          <a href="/models" class="block text-sm text-gray-300 hover:text-white py-1">Models</a>
           <a href="/upload" class="block text-sm text-purple-300 hover:text-white py-1 font-medium">Install</a>
           <div class="pt-2 border-t border-gray-800/60">
             <div class="text-xs uppercase tracking-wider text-gray-500 mb-2">More</div>
@@ -376,7 +382,20 @@ export function loginPage(): string {
   );
 }
 
-export function dashboardPage(user: User, stats: { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number; rank: number; upload_count: number; platformBreakdown?: Record<string, { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number }> }): string {
+export function dashboardPage(
+  user: User,
+  stats: {
+    total_cost: number;
+    total_tokens: number;
+    total_output_tokens: number;
+    days_active: number;
+    rank: number;
+    upload_count: number;
+    platformBreakdown?: Record<string, { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number }>;
+    modelAnalytics?: ModelAnalyticsBundle;
+    modelWindowTokens?: number;
+  }
+): string {
   const title = getTitle(stats.total_tokens);
   return layout(
     'Dashboard',
@@ -426,6 +445,27 @@ export function dashboardPage(user: User, stats: { total_cost: number; total_tok
         </div>`];
       }).join('');
       return cards ? `<div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">${cards}</div>` : '';
+    })()}
+
+    ${(() => {
+      const ma = stats.modelAnalytics;
+      if (!ma || ma.global.models.length === 0) return '';
+      const windowTokens = stats.modelWindowTokens ?? stats.total_tokens;
+      return `${dailyModelChart(ma.trend, {
+        title: 'Your Top Models (Last 30 Days)',
+        subtitle: 'Daily token usage across your coding agents',
+      })}
+      ${topModelsCard(ma.global, windowTokens, {
+        title: 'Your Model Breakdown',
+        subtitle: 'Most used models in the last 30 days',
+        showUsers: false,
+        maxRows: 15,
+        moreHref: '/models',
+      })}
+      ${modelsByPlatformCard(ma.summary, windowTokens, {
+        title: 'Your Models by Platform',
+        showUsers: false,
+      })}`;
     })()}
 
     <div class="flex gap-4 mb-8">
@@ -1842,6 +1882,8 @@ export function profilePage(
     output_ratio: number;
     meets_efficiency_threshold: boolean;
     platformBreakdown?: Record<string, { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number; last_active: string | null }>;
+    modelAnalytics?: ModelAnalyticsBundle;
+    modelWindowTokens?: number;
   },
   favTools: string[],
   heatmapData: { date: string; cost: number; tokens: number; sessions: number }[],
@@ -2069,6 +2111,26 @@ export function profilePage(
         <h2 class="text-lg font-semibold mb-4">Platform Breakdown</h2>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">${cards}</div>
       </div>`;
+    })()}
+
+    ${(() => {
+      const ma = stats.modelAnalytics;
+      if (!ma || ma.global.models.length === 0) return '';
+      const windowTokens = stats.modelWindowTokens ?? stats.total_tokens;
+      return `${dailyModelChart(ma.trend, {
+        title: 'Top Models (Last 30 Days)',
+        subtitle: `Daily token usage by model for ${profileUser.display_name}`,
+      })}
+      ${topModelsCard(ma.global, windowTokens, {
+        title: 'Model Usage',
+        subtitle: 'Last 30 days across all platforms',
+        showUsers: false,
+        maxRows: 15,
+      })}
+      ${modelsByPlatformCard(ma.summary, windowTokens, {
+        title: 'Models by Platform',
+        showUsers: false,
+      })}`;
     })()}
 
     ${gitHtml}

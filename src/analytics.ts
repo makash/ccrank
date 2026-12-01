@@ -1,20 +1,13 @@
-import { escapeHtml, formatCost, formatTokens, type User } from './utils';
+import { escapeHtml, formatCost, formatTokens, isValidPlatform, type User } from './utils';
 import { layout } from './html';
-
-const PLATFORM_ORDER = ['claude', 'codex', 'kimi', 'grok', 'glm', 'pi', 'opencode', 'cursor', 'muse', 'agy'];
-
-const PLATFORM_COLORS: Record<string, { hex: string; label: string }> = {
-  claude: { hex: '#c084fc', label: 'Claude Code' },
-  codex: { hex: '#34d399', label: 'Codex CLI' },
-  kimi: { hex: '#38bdf8', label: 'Kimi Code' },
-  grok: { hex: '#fb7185', label: 'Grok CLI' },
-  glm: { hex: '#fbbf24', label: 'GLM (Z Code)' },
-  pi: { hex: '#2dd4bf', label: 'Pi' },
-  opencode: { hex: '#fb923c', label: 'OpenCode' },
-  cursor: { hex: '#818cf8', label: 'Cursor' },
-  muse: { hex: '#e879f9', label: 'Muse Code' },
-  agy: { hex: '#60a5fa', label: 'Antigravity' },
-};
+import type { GlobalModelsSummary, ModelTrendSummary, ModelUsageSummary } from './models';
+import {
+  PLATFORM_COLORS,
+  PLATFORM_ORDER,
+  dailyModelChart,
+  modelsByPlatformCard,
+  topModelsCard,
+} from './models-ui';
 
 const LINE_COLORS = ['#a78bfa', '#34d399', '#38bdf8', '#fbbf24'];
 
@@ -37,6 +30,20 @@ export interface AnalyticsData {
   days: AnalyticsDay[];
   totals: { tokens: number; cost: number; users: number };
   topUsers: AnalyticsUserSeries[];
+  /** Absent when the model query failed; the section is then hidden. */
+  models?: ModelUsageSummary;
+  globalModels?: GlobalModelsSummary;
+  modelTrend?: ModelTrendSummary;
+}
+
+export interface ModelsPageData {
+  range: number;
+  platform: string | null;
+  totalWindowTokens: number;
+  activeUsers: number;
+  models?: ModelUsageSummary;
+  globalModels?: GlobalModelsSummary;
+  modelTrend?: ModelTrendSummary;
 }
 
 function statCard(label: string, value: string, valueClass: string): string {
@@ -193,6 +200,17 @@ export function analyticsPage(data: AnalyticsData, user: User | null = null): st
         <h2 class="text-sm font-semibold text-gray-200 mb-4">Daily Consumption</h2>
         ${dailyConsumptionChart(data.days)}
       </div>
+      ${dailyModelChart(data.modelTrend, {
+        title: 'Top Models',
+        subtitle: `Daily token usage by model across ccrank.dev (last ${data.range}d)`,
+      })}
+      ${topModelsCard(data.globalModels, data.totals.tokens, {
+        title: 'LLM Leaderboard',
+        subtitle: `Top models across all platforms (last ${data.range}d)`,
+        maxRows: 10,
+        moreHref: `/models?range=${data.range}`,
+      })}
+      ${modelsByPlatformCard(data.models, data.totals.tokens)}
       <div class="bg-gray-900 border border-gray-800 rounded-xl p-6 mb-6">
         <h2 class="text-sm font-semibold text-gray-200 mb-4">Top 4 Race — Daily Tokens</h2>
         ${topRaceChart(data)}
@@ -209,4 +227,75 @@ export function analyticsPage(data: AnalyticsData, user: User | null = null): st
     canonicalPath: '/analytics',
     description: 'Daily AI coding token consumption, cost, and platform breakdown across ccrank.dev.',
   });
+}
+
+export function modelsPage(data: ModelsPageData, user: User | null = null): string {
+  const activePlatform = data.platform && isValidPlatform(data.platform) ? data.platform : null;
+  const platQuery = activePlatform ? `&platform=${activePlatform}` : '';
+  const rangeLink = (value: number, label: string) =>
+    `<a href="/models?range=${value}${platQuery}" class="px-3 py-1.5 rounded-lg text-sm transition ${data.range === value ? 'bg-purple-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'}">${label}</a>`;
+
+  const platformTabs = [
+    `<a href="/models?range=${data.range}" class="px-3 py-1.5 text-xs font-medium rounded-md transition ${!activePlatform ? 'bg-emerald-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'}">All</a>`,
+    ...PLATFORM_ORDER.map((key) => {
+      const label = PLATFORM_COLORS[key]?.label || key;
+      const isActive = activePlatform === key;
+      return `<a href="/models?range=${data.range}&platform=${key}" class="px-3 py-1.5 text-xs font-medium rounded-md transition ${isActive ? 'bg-emerald-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'}">${escapeHtml(label)}</a>`;
+    }),
+  ].join('');
+
+  const attributedTokens = data.globalModels?.totalAttributedTokens ?? 0;
+  const modelCount = data.globalModels?.totalModels ?? 0;
+  const coveragePct =
+    data.totalWindowTokens > 0
+      ? `${((Math.min(1, attributedTokens / data.totalWindowTokens)) * 100).toFixed(1)}%`
+      : '0.0%';
+
+  const activeLabel = activePlatform ? PLATFORM_COLORS[activePlatform]?.label || activePlatform : null;
+  const hasModels = Boolean(data.globalModels && data.globalModels.models.length > 0);
+
+  const content = `<div class="max-w-6xl mx-auto px-4 py-8">
+    <div class="flex flex-wrap items-center justify-between gap-4 mb-4">
+      <div>
+        <h1 class="text-2xl font-bold bg-gradient-to-r from-purple-400 to-cyan-400 bg-clip-text text-transparent">${activeLabel ? `${escapeHtml(activeLabel)} Models` : 'Top Models'}</h1>
+        <p class="text-sm text-gray-400 mt-1">OpenRouter-style token rankings and daily trends across ccrank.dev${activeLabel ? ` (${escapeHtml(activeLabel)})` : ''}.</p>
+      </div>
+      <div class="flex gap-2">${rangeLink(7, '7d')}${rangeLink(30, '30d')}${rangeLink(90, '90d')}</div>
+    </div>
+
+    <div class="flex flex-wrap gap-2 mb-6">${platformTabs}</div>
+
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+      ${statCard('Attributed Tokens', formatTokens(attributedTokens), 'text-cyan-400')}
+      ${statCard('Models Tracked', String(modelCount), 'text-purple-400')}
+      ${statCard('Breakdown Coverage', coveragePct, 'text-emerald-400')}
+      ${statCard('Active Users', String(data.activeUsers), 'text-amber-400')}
+    </div>
+
+    ${
+      hasModels
+        ? `${dailyModelChart(data.modelTrend, {
+            title: activeLabel ? `${activeLabel} — Daily Tokens by Model` : 'Top Models — Daily Tokens',
+            subtitle: `Stacked daily usage across the top models (last ${data.range}d)`,
+          })}
+          ${topModelsCard(data.globalModels, data.totalWindowTokens, {
+            title: 'LLM Leaderboard',
+            subtitle: `Most used models over the last ${data.range} days`,
+            maxRows: 25,
+          })}
+          ${modelsByPlatformCard(data.models, data.totalWindowTokens)}`
+        : `<div class="bg-gray-900 border border-gray-800 rounded-xl p-10 text-center text-gray-400">
+            <p class="text-base mb-1">No per-model breakdown data yet${activeLabel ? ` for ${escapeHtml(activeLabel)}` : ''}.</p>
+            <p class="text-xs text-gray-500">Per-model details populate automatically as CLI uploads arrive.</p>
+          </div>`
+    }
+  </div>`;
+
+  const title = activeLabel ? `${activeLabel} Models` : 'Models';
+  const canonicalPath = activePlatform ? `/models?platform=${activePlatform}` : '/models';
+  const description = activeLabel
+    ? `Daily usage and token rankings for ${activeLabel} models on ccrank.dev.`
+    : 'Top AI coding models ranked by daily token usage, cost, cache rate, and market share across ccrank.dev.';
+
+  return layout(title, content, user, { canonicalPath, description });
 }

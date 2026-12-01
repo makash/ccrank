@@ -30,7 +30,8 @@ import {
   profilePage,
   errorPage,
 } from './html';
-import { analyticsPage, type AnalyticsData, type AnalyticsDay, type AnalyticsUserSeries } from './analytics';
+import { analyticsPage, modelsPage, type AnalyticsData, type AnalyticsDay, type AnalyticsUserSeries, type ModelsPageData } from './analytics';
+import { queryModelAnalytics, type ModelAnalyticsBundle } from './models';
 import { isValidView, isValidPlatform, isValidDateString, getDateRange, sanitizeSource, slugify, isValidSlug, PLATFORMS, type ViewType } from './utils';
 import { generateCardSvg, type CardData } from './card';
 import { generateCardHtml } from './card-png';
@@ -153,6 +154,30 @@ function computeStreak(values: number[]): number {
     else break;
   }
   return streak;
+}
+
+async function fetchUserModelWindow(
+  db: D1Database,
+  userId: string,
+  days = 30
+): Promise<{ analytics: ModelAnalyticsBundle | undefined; windowTokens: number }> {
+  const dates = getLastNDates(days);
+  const startDate = dates[0];
+  const [analytics, totalsRow] = await Promise.all([
+    queryModelAnalytics(db, startDate, dates, { userId }).catch((err) => {
+      console.error('models: user model query failed', err);
+      return undefined;
+    }),
+    db
+      .prepare('SELECT COALESCE(SUM(total_tokens), 0) AS t FROM daily_usage WHERE total_tokens > 0 AND date >= ? AND user_id = ?')
+      .bind(startDate, userId)
+      .first()
+      .catch(() => null),
+  ]);
+  return {
+    analytics,
+    windowTokens: Number((totalsRow as any)?.t) || 0,
+  };
 }
 
 // ─── CLI minimum-version gate ─────────────────────────────────────────────────
@@ -344,13 +369,15 @@ app.get('/', async (c) => {
     .bind(user.id)
     .first();
 
-  // Platform breakdown for dashboard
-  const dashPlatformStats = await c.env.DB.prepare(
-    `SELECT COALESCE(platform, 'claude') as platform,
-     COALESCE(SUM(cost_usd), 0) as total_cost, COALESCE(SUM(total_tokens), 0) as total_tokens,
-     COALESCE(SUM(output_tokens), 0) as total_output_tokens, COUNT(DISTINCT CASE WHEN total_tokens > 0 THEN date END) as days_active
-     FROM daily_usage WHERE user_id = ? GROUP BY COALESCE(platform, 'claude')`
-  ).bind(user.id).all();
+  const [dashPlatformStats, userModelWindow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COALESCE(platform, 'claude') as platform,
+       COALESCE(SUM(cost_usd), 0) as total_cost, COALESCE(SUM(total_tokens), 0) as total_tokens,
+       COALESCE(SUM(output_tokens), 0) as total_output_tokens, COUNT(DISTINCT CASE WHEN total_tokens > 0 THEN date END) as days_active
+       FROM daily_usage WHERE user_id = ? GROUP BY COALESCE(platform, 'claude')`
+    ).bind(user.id).all(),
+    fetchUserModelWindow(c.env.DB, user.id, 30),
+  ]);
 
   const dashPlatformBreakdown: Record<string, { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number }> = {};
   for (const row of (dashPlatformStats.results || []) as any[]) {
@@ -371,6 +398,8 @@ app.get('/', async (c) => {
       rank: (rankResult as any)?.rank ?? 0,
       upload_count: (uploadCount as any)?.cnt ?? 0,
       platformBreakdown: dashPlatformBreakdown,
+      modelAnalytics: userModelWindow.analytics,
+      modelWindowTokens: userModelWindow.windowTokens,
     })
   );
 });
@@ -478,9 +507,15 @@ app.get('/analytics', async (c) => {
   const user = c.get('user');
   const rangeParam = parseInt(c.req.query('range') || '30', 10);
   const range = rangeParam === 90 ? 90 : 30;
-  const since = new Date();
-  since.setDate(since.getDate() - (range - 1));
-  const startDate = since.toISOString().slice(0, 10);
+  const windowDates = getLastNDates(range);
+  const startDate = windowDates[0];
+
+  // Best-effort: a failing model query (e.g. 0014 not applied yet) hides the
+  // model sections instead of taking down the whole page.
+  const modelsPromise = queryModelAnalytics(c.env.DB, startDate, windowDates).catch((err) => {
+    console.error('analytics: model usage query failed', err);
+    return undefined;
+  });
 
   const [dailyRes, activesRes, topRes, countRes] = await Promise.all([
     c.env.DB.prepare(
@@ -547,6 +582,8 @@ app.get('/analytics', async (c) => {
     topUsers = ids.map((id) => byId.get(id)).filter((entry): entry is AnalyticsUserSeries => entry !== undefined);
   }
 
+  const modelAnalytics = await modelsPromise;
+
   const data: AnalyticsData = {
     range,
     days,
@@ -556,9 +593,50 @@ app.get('/analytics', async (c) => {
       users: Number(((countRes.results || [])[0] as any)?.u) || 0,
     },
     topUsers,
+    models: modelAnalytics?.summary,
+    globalModels: modelAnalytics?.global,
+    modelTrend: modelAnalytics?.trend,
   };
 
   return c.html(analyticsPage(data, user));
+});
+
+app.get('/models', async (c) => {
+  const user = c.get('user');
+  const rangeParam = parseInt(c.req.query('range') || '30', 10);
+  const range = rangeParam === 7 ? 7 : rangeParam === 90 ? 90 : 30;
+  const platformParam = c.req.query('platform') || '';
+  const platform = isValidPlatform(platformParam) ? platformParam : null;
+  const windowDates = getLastNDates(range);
+  const startDate = windowDates[0];
+
+  const platClause = platform ? " AND COALESCE(platform, 'claude') = ?" : '';
+  const windowBindings = platform ? [startDate, platform] : [startDate];
+
+  const [windowStats, modelAnalytics] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(total_tokens), 0) AS t, COUNT(DISTINCT user_id) AS u
+       FROM daily_usage WHERE total_tokens > 0 AND date >= ?${platClause}`
+    )
+      .bind(...windowBindings)
+      .first(),
+    queryModelAnalytics(c.env.DB, startDate, windowDates, { platform }).catch((err) => {
+      console.error('models: model usage query failed', err);
+      return undefined;
+    }),
+  ]);
+
+  const data: ModelsPageData = {
+    range,
+    platform,
+    totalWindowTokens: Number((windowStats as any)?.t) || 0,
+    activeUsers: Number((windowStats as any)?.u) || 0,
+    models: modelAnalytics?.summary,
+    globalModels: modelAnalytics?.global,
+    modelTrend: modelAnalytics?.trend,
+  };
+
+  return c.html(modelsPage(data, user));
 });
 
 app.get('/upload', (c) => {
@@ -757,14 +835,16 @@ app.get('/user/:slug', async (c) => {
     };
   })();
 
-  // Platform breakdown stats
-  const platformStats = await c.env.DB.prepare(
-    `SELECT COALESCE(platform, 'claude') as platform,
-     COALESCE(SUM(cost_usd), 0) as total_cost, COALESCE(SUM(total_tokens), 0) as total_tokens,
-     COALESCE(SUM(output_tokens), 0) as total_output_tokens, COALESCE(SUM(cache_read_tokens), 0) as total_cache_read,
-     COUNT(DISTINCT CASE WHEN total_tokens > 0 THEN date END) as days_active, MAX(CASE WHEN total_tokens > 0 THEN date END) as last_active
-     FROM daily_usage WHERE user_id = ? GROUP BY COALESCE(platform, 'claude')`
-  ).bind((profileUser as any).id).all();
+  const [platformStats, userModelWindow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COALESCE(platform, 'claude') as platform,
+       COALESCE(SUM(cost_usd), 0) as total_cost, COALESCE(SUM(total_tokens), 0) as total_tokens,
+       COALESCE(SUM(output_tokens), 0) as total_output_tokens, COALESCE(SUM(cache_read_tokens), 0) as total_cache_read,
+       COUNT(DISTINCT CASE WHEN total_tokens > 0 THEN date END) as days_active, MAX(CASE WHEN total_tokens > 0 THEN date END) as last_active
+       FROM daily_usage WHERE user_id = ? GROUP BY COALESCE(platform, 'claude')`
+    ).bind((profileUser as any).id).all(),
+    fetchUserModelWindow(c.env.DB, (profileUser as any).id, 30),
+  ]);
 
   const platformBreakdown: Record<string, { total_cost: number; total_tokens: number; total_output_tokens: number; days_active: number; last_active: string | null }> = {};
   for (const row of (platformStats.results || []) as any[]) {
@@ -795,6 +875,8 @@ app.get('/user/:slug', async (c) => {
     output_ratio: (totalTokens - totalCacheRead) > 0 ? totalOutputTokens / (totalTokens - totalCacheRead) : 0,
     meets_efficiency_threshold: totalCost >= 100 && daysActive >= 10,
     platformBreakdown,
+    modelAnalytics: userModelWindow.analytics,
+    modelWindowTokens: userModelWindow.windowTokens,
   };
 
   const isSharingEnabled = (profileUser as any).sharing_enabled === 1;
@@ -1261,38 +1343,55 @@ app.post('/api/upload', async (c) => {
   // ~27B tokens of historical peaks whose source logs had since been pruned
   // (totals may only ever go up — see ed592af and e6ed7d5).
   const mergeValue = (column: string) => `MAX(excluded.${column}, daily_usage.${column})`;
-  const stmt = c.env.DB.prepare(
-    `INSERT INTO daily_usage (id, upload_id, user_id, date, source, platform, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, total_tokens, cost_usd, models_used)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, date, source, platform) DO UPDATE SET
-       upload_id = excluded.upload_id,
-       input_tokens = ${mergeValue('input_tokens')},
-       output_tokens = ${mergeValue('output_tokens')},
-       cache_creation_tokens = ${mergeValue('cache_creation_tokens')},
-       cache_read_tokens = ${mergeValue('cache_read_tokens')},
-       total_tokens = ${mergeValue('total_tokens')},
-       cost_usd = ${mergeValue('cost_usd')},
-       models_used = excluded.models_used`
-  );
-
-  const batch = report.entries.map((entry) =>
-    stmt.bind(
-      generateId(),
-      uploadId,
-      user.id,
-      entry.date,
-      source,
-      entry.platform,
-      entry.inputTokens,
-      entry.outputTokens,
-      entry.cacheCreationTokens,
-      entry.cacheReadTokens,
-      entry.totalTokens,
-      entry.costUsd,
-      JSON.stringify(entry.modelsUsed)
-    )
-  );
-
+  // Per-model detail is display metadata, but its sums are shown as token
+  // totals, so it follows the same never-lower rule: it fills a NULL, and is
+  // replaced only by a report at least as large as the stored peak. A smaller
+  // report (pruned logs) or one with no breakdown (older CLI) leaves it alone.
+  const mergeBreakdowns = `CASE
+         WHEN excluded.model_breakdowns IS NULL THEN daily_usage.model_breakdowns
+         WHEN daily_usage.model_breakdowns IS NULL THEN excluded.model_breakdowns
+         WHEN excluded.total_tokens >= daily_usage.total_tokens THEN excluded.model_breakdowns
+         ELSE daily_usage.model_breakdowns
+       END`;
+  const buildUploadBatch = (withBreakdowns: boolean) => {
+    const extraCol = withBreakdowns ? ', model_breakdowns' : '';
+    const extraVal = withBreakdowns ? ', ?' : '';
+    const extraSet = withBreakdowns ? `,\n       model_breakdowns = ${mergeBreakdowns}` : '';
+    const stmt = c.env.DB.prepare(
+      `INSERT INTO daily_usage (id, upload_id, user_id, date, source, platform, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, total_tokens, cost_usd, models_used${extraCol})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${extraVal})
+       ON CONFLICT(user_id, date, source, platform) DO UPDATE SET
+         upload_id = excluded.upload_id,
+         input_tokens = ${mergeValue('input_tokens')},
+         output_tokens = ${mergeValue('output_tokens')},
+         cache_creation_tokens = ${mergeValue('cache_creation_tokens')},
+         cache_read_tokens = ${mergeValue('cache_read_tokens')},
+         total_tokens = ${mergeValue('total_tokens')},
+         cost_usd = ${mergeValue('cost_usd')},
+         models_used = excluded.models_used${extraSet}`
+    );
+    return report.entries.map((entry) => {
+      const bindings: unknown[] = [
+        generateId(),
+        uploadId,
+        user.id,
+        entry.date,
+        source,
+        entry.platform,
+        entry.inputTokens,
+        entry.outputTokens,
+        entry.cacheCreationTokens,
+        entry.cacheReadTokens,
+        entry.totalTokens,
+        entry.costUsd,
+        JSON.stringify(entry.modelsUsed),
+      ];
+      if (withBreakdowns) {
+        bindings.push(entry.modelBreakdowns.length > 0 ? JSON.stringify(entry.modelBreakdowns) : null);
+      }
+      return stmt.bind(...bindings);
+    });
+  };
   // Review-only anomaly queue: sample the trailing-30d median BEFORE the
   // upsert batch commits. Sampling after the commit lets a stuffed upload
   // set its own median so the 20x tripwire never fires. Best-effort: any
@@ -1327,7 +1426,19 @@ app.post('/api/upload', async (c) => {
     preUpsertMedian = null;
   }
 
-  await c.env.DB.batch(batch);
+  try {
+    await c.env.DB.batch(buildUploadBatch(true));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Zero-downtime fallback if migration 0014_model_breakdowns.sql has not
+    // been applied to D1 yet: retry the same monotonic max-merge without
+    // model_breakdowns so uploads never fail during rollout.
+    if (!/(?:no such column|has no column named).*model_breakdowns/i.test(msg)) {
+      throw err;
+    }
+    console.warn('upload: daily_usage.model_breakdowns missing, falling back to legacy upsert');
+    await c.env.DB.batch(buildUploadBatch(false));
+  }
 
   // Review-only anomaly queue: flag suspicious rows for admin review.
   // NEVER rejects: best-effort inside try/catch so flagging can never fail
@@ -1651,6 +1762,76 @@ app.get('/api/leaderboard', async (c) => {
   });
 });
 
+app.get('/api/models', async (c) => {
+  const rangeParam = parseInt(c.req.query('range') || '30', 10);
+  const range = rangeParam === 7 ? 7 : rangeParam === 90 ? 90 : 30;
+  const platformParam = c.req.query('platform') || '';
+  const platform = isValidPlatform(platformParam) ? platformParam : null;
+  const userSlug = (c.req.query('user') || '').trim();
+  const windowDates = getLastNDates(range);
+  const startDate = windowDates[0];
+
+  let targetUser: { id: string; display_name: string; share_slug: string } | null = null;
+  if (userSlug) {
+    const row = await c.env.DB.prepare(
+      'SELECT id, display_name, share_slug FROM users WHERE share_slug = ? AND sharing_enabled = 1'
+    )
+      .bind(userSlug)
+      .first();
+    if (!row) {
+      return c.json({ ok: false, error: 'User not found or sharing is disabled' }, 404);
+    }
+    targetUser = row as { id: string; display_name: string; share_slug: string };
+  }
+
+  let windowClause = '';
+  const windowBindings: string[] = [startDate];
+  if (platform) {
+    windowClause += " AND COALESCE(platform, 'claude') = ?";
+    windowBindings.push(platform);
+  }
+  if (targetUser) {
+    windowClause += ' AND user_id = ?';
+    windowBindings.push(targetUser.id);
+  }
+
+  const [windowStats, bundle] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COALESCE(SUM(total_tokens), 0) AS t
+       FROM daily_usage WHERE total_tokens > 0 AND date >= ?${windowClause}`
+    )
+      .bind(...windowBindings)
+      .first(),
+    queryModelAnalytics(c.env.DB, startDate, windowDates, {
+      platform,
+      userId: targetUser?.id || null,
+    }).catch(() => undefined),
+  ]);
+
+  const totalWindowTokens = Number((windowStats as any)?.t) || 0;
+  const attributedTokens = bundle?.global.totalAttributedTokens ?? 0;
+  const coverage = totalWindowTokens > 0 ? Math.min(1, attributedTokens / totalWindowTokens) : 0;
+
+  return c.json(
+    {
+      ok: true,
+      scope: targetUser ? 'user' : 'global',
+      range,
+      platform,
+      ...(targetUser ? { user: { display_name: targetUser.display_name, share_slug: targetUser.share_slug } } : {}),
+      startDate,
+      totalWindowTokens,
+      attributedTokens,
+      coverage,
+      models: bundle?.global.models || [],
+      byPlatform: bundle?.summary.platforms || [],
+      daily: bundle?.trend.days || [],
+    },
+    200,
+    { 'Cache-Control': 'public, max-age=300' }
+  );
+});
+
 app.get('/api/me', async (c) => {
   const sessionUser = c.get('user');
   const tokenUser = sessionUser ? null : await getTokenUser(c);
@@ -1869,6 +2050,7 @@ app.get('/sitemap.xml', async (c) => {
     'https://ccrank.dev/',
     'https://ccrank.dev/leaderboard',
     ...PLATFORMS.map((p) => `https://ccrank.dev/leaderboard?platform=${p}`),
+    'https://ccrank.dev/models',
     'https://ccrank.dev/analytics',
     'https://ccrank.dev/history',
     'https://ccrank.dev/about',
@@ -1905,6 +2087,7 @@ const LLMS_TXT = `# ccrank.dev — AI Coding Token Leaderboard
 ## Pages
 - [Home](https://ccrank.dev/): Overview and top podium rankings.
 - [Leaderboard](https://ccrank.dev/leaderboard): Global rankings sortable by tokens, cost, output per dollar, cache rate, and output ratio.
+- [Models](https://ccrank.dev/models): Top AI models ranked by token usage, market share, cost, cache rate, and daily stacked trends (filterable by platform and time range).
 - [Antigravity (AGY) Leaderboard](https://ccrank.dev/leaderboard?platform=agy): Dedicated Antigravity leaderboard.
 - [Analytics](https://ccrank.dev/analytics): Daily token consumption, cost, and platform breakdown charts.
 - [History](https://ccrank.dev/history): Historical daily, weekly, and monthly snapshots.
@@ -1925,6 +2108,7 @@ const LLMS_TXT = `# ccrank.dev — AI Coding Token Leaderboard
 ## Public JSON APIs
 - \`GET https://ccrank.dev/api/platforms\` — List of supported platform keys
 - \`GET https://ccrank.dev/api/leaderboard\` — Leaderboard JSON (supports \`?platform=<key>&sort=<tokens|cost|output_per_dollar|cache_rate|output_ratio>&view=<daily|weekly|monthly>&date=YYYY-MM-DD\`)
+- \`GET https://ccrank.dev/api/models\` — Per-model rankings and daily model series JSON (supports \`?range=7|30|90&platform=<key>&user=<share_slug>\`)
 
 ## CLI & Source
 - [GitHub Repository](https://github.com/makash/ccrank)
