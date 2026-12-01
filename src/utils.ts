@@ -36,7 +36,7 @@ export interface LeaderboardEntry {
 
 export type SortKey = 'cost' | 'tokens' | 'output_per_dollar' | 'cache_rate' | 'output_ratio';
 
-export type Platform = 'claude' | 'codex' | 'kimi' | 'grok' | 'glm' | 'pi' | 'opencode' | 'cursor' | 'muse';
+export type Platform = 'claude' | 'codex' | 'kimi' | 'grok' | 'glm' | 'pi' | 'opencode' | 'cursor' | 'muse' | 'agy';
 
 export type ViewType = 'daily' | 'weekly' | 'monthly';
 
@@ -119,6 +119,7 @@ export const PLATFORMS: readonly Platform[] = Object.freeze<Platform[]>([
   'opencode',
   'cursor',
   'muse',
+  'agy',
 ]);
 
 export function isValidPlatform(platform: string | undefined): platform is Platform {

@@ -11,7 +11,7 @@
  * versions where daily rows use `period` instead of `date`.
  */
 
-export type Platform = 'claude' | 'codex' | 'kimi' | 'grok' | 'glm' | 'pi' | 'opencode' | 'cursor' | 'muse';
+export type Platform = 'claude' | 'codex' | 'kimi' | 'grok' | 'glm' | 'pi' | 'opencode' | 'cursor' | 'muse' | 'agy';
 
 export interface DailyEntry {
   date: string;
@@ -158,6 +158,20 @@ export function detectPlatform(models: string[]): Platform {
     // Check before the vendor checks so a Pi-fronted "pi-meta-muse-spark-…"
     // name still resolves to the vendor that owns it.
     if (lower.includes('muse')) return 'muse';
+    // Antigravity (agy) uses explicit agy/antigravity markers; bare gemini-*
+    // names are intentionally left alone so Gemini CLI / Pi rows are not
+    // misfiled (ccrank-git sends explicit platform: "agy" on /api/upload).
+    if (
+      lower === 'agy' ||
+      lower.startsWith('agy-') ||
+      lower.startsWith('agy/') ||
+      lower.endsWith('-agy') ||
+      lower.includes('-agy-') ||
+      lower.includes('/agy') ||
+      lower.includes('antigravity')
+    ) {
+      return 'agy';
+    }
     if (kimiContains.some((part) => lower.includes(part))) return 'kimi';
     if (grokContains.some((part) => lower.includes(part))) return 'grok';
     if (glmContains.some((part) => lower.includes(part))) return 'glm';
