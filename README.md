@@ -50,6 +50,7 @@ The entire app was built on a phone using [Claude Code](https://claude.ai), depl
 | :medal_sports: | **Gamified Titles** | Apprentice, Practitioner, Power User, Token Whale, Token Maximalist |
 | :clock3: | **Time-Travel History** | Browse daily, weekly, and monthly snapshots with date navigation |
 | :computer: | **Multi-Machine Tracking** | Aggregate usage across laptops, desktops, and cloud instances |
+| :bar_chart: | **Usage by Model** | OpenRouter-style Top Models ranking, daily stacked model charts, and per-platform model breakdowns (overall and per user) |
 | :frame_with_picture: | **Shareable Social Cards** | OG-image-ready SVG cards with your stats for Twitter/LinkedIn |
 | :lock: | **Google OAuth** | One-click sign-in, no passwords |
 | :busts_in_silhouette: | **Public Registration** | Anyone with a Google account can join |
@@ -106,8 +107,11 @@ new files, in numeric order:
 npx wrangler d1 execute claude-leaderboard-db --file=migrations/0011_review_flags.sql
 npx wrangler d1 execute claude-leaderboard-db --file=migrations/0012_unknown_date_cleanup.sql
 npx wrangler d1 execute claude-leaderboard-db --file=migrations/0013_review_flag_status.sql
+npx wrangler d1 execute claude-leaderboard-db --file=migrations/0014_model_breakdowns.sql
 # local twin: add --local to each command above
 ```
+
+To backfill historical per-model breakdowns after applying `0014`, clear `~/.ccrank/usage-maxima-*.json` and run `ccrank-git --upload-usage` (server max-merge preserves all existing peaks).
 
 
 Fresh databases need BOTH `npm run db:migrate` AND `npm run db:seed` —
@@ -216,6 +220,8 @@ Registration is public. Sign in with Google and your account is created automati
 |--------|------|------|-------------|
 | `GET` | `/` | Optional | Landing / dashboard |
 | `GET` | `/leaderboard` | No | Public leaderboard |
+| `GET` | `/models` | No | Top models rankings, daily model chart, and per-platform breakdowns |
+| `GET` | `/analytics` | No | Sitewide consumption, platform, and model analytics |
 | `GET` | `/history` | No | Time-travel history |
 | `GET` | `/about` | No | Origin story |
 | `GET` | `/card/:slug` | No | Public stats card |
@@ -227,6 +233,7 @@ Registration is public. Sign in with Google and your account is created automati
 | `POST` | `/api/upload` | Yes | Upload ccusage JSON (used by CLI) |
 | `POST` | `/api/settings/sharing` | Yes | Save sharing prefs |
 | `GET` | `/api/leaderboard` | No | Leaderboard JSON |
+| `GET` | `/api/models` | No | Per-model usage JSON (`?range=7\|30\|90&platform=&user=`) |
 | `GET` | `/api/me` | Yes | Current user + stats |
 | `GET` | `/api/me/usage` | Yes | Current user's daily/weekly/monthly usage stats |
 | `POST` | `/api/invites/create` | Yes | Generate invite code |

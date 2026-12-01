@@ -17,6 +17,18 @@ jobs:
 
       - run: npm ci
 
+      - name: Apply 0014_model_breakdowns migration if needed
+        continue-on-error: true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          has_col=$(npx wrangler d1 execute claude-leaderboard-db --remote --json --command "SELECT name FROM pragma_table_info('daily_usage') WHERE name = 'model_breakdowns';" | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log((d[0]?.results || []).length);")
+          if [ "$has_col" = "0" ]; then
+            npx wrangler d1 execute claude-leaderboard-db --remote --file=migrations/0014_model_breakdowns.sql
+          else
+            echo "daily_usage.model_breakdowns already present"
+          fi
+
       - run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

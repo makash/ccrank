@@ -72,6 +72,7 @@ test('GET /sitemap.xml includes public pages, all platforms including agy, and s
   assert.ok(xml.includes('<loc>https://ccrank.dev/leaderboard</loc>'));
   assert.ok(xml.includes('<loc>https://ccrank.dev/leaderboard?platform=agy</loc>'));
   assert.ok(xml.includes('<loc>https://ccrank.dev/leaderboard?platform=muse</loc>'));
+  assert.ok(xml.includes('<loc>https://ccrank.dev/models</loc>'));
   assert.ok(xml.includes('<loc>https://ccrank.dev/analytics</loc>'));
   assert.ok(xml.includes('<loc>https://ccrank.dev/history</loc>'));
   assert.ok(xml.includes('<loc>https://ccrank.dev/about</loc>'));
@@ -89,6 +90,8 @@ test('GET /llms.txt and /llms-full.txt serve llmstxt.org summaries covering all 
   assert.ok(txt.includes('Antigravity (AGY)'));
   assert.ok(txt.includes('Muse Code'));
   assert.ok(txt.includes('https://ccrank.dev/api/leaderboard'));
+  assert.ok(txt.includes('https://ccrank.dev/models'));
+  assert.ok(txt.includes('https://ccrank.dev/api/models'));
   assert.ok(txt.includes('https://ccrank.dev/llms-full.txt'));
 
   const fullRes = await app.default.request('https://ccrank.dev/llms-full.txt', {}, {});
