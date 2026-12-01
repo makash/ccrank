@@ -205,5 +205,8 @@ export function analyticsPage(data: AnalyticsData, user: User | null = null): st
     }
   </div>`;
 
-  return layout('Analytics | ccrank.dev', content, user);
+  return layout('Analytics', content, user, {
+    canonicalPath: '/analytics',
+    description: 'Daily AI coding token consumption, cost, and platform breakdown across ccrank.dev.',
+  });
 }

@@ -32,7 +32,12 @@ const PLATFORM_META = [
   { key: 'agy', label: 'Antigravity', shortLabel: 'AGY', dot: 'bg-blue-400', text: 'text-blue-300' },
 ] as const;
 
-export function layout(title: string, content: string, user: User | null = null, ogOverrides?: { image?: string; description?: string }): string {
+export function layout(
+  title: string,
+  content: string,
+  user: User | null = null,
+  ogOverrides?: { image?: string; description?: string; canonicalPath?: string; noIndex?: boolean }
+): string {
   const nav = user
     ? `<nav class="border-b border-gray-800 bg-gray-900/80 backdrop-blur-sm sticky top-0 z-50">
         <div class="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between">
@@ -119,6 +124,35 @@ export function layout(title: string, content: string, user: User | null = null,
         </div>
       </nav>`;
 
+  const defaultDesc =
+    'Track and compare AI coding token usage across Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, OpenCode, Muse Code, and Antigravity (AGY) on ccrank.dev.';
+  const metaDesc = ogOverrides?.description || defaultDesc;
+  const canonicalUrl = ogOverrides?.canonicalPath
+    ? `https://ccrank.dev${ogOverrides.canonicalPath}`
+    : 'https://ccrank.dev/';
+  const robotsMeta = ogOverrides?.noIndex ? '\n  <meta name="robots" content="noindex, nofollow">' : '';
+  const jsonLd = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'WebApplication',
+    name: 'AI Coding Token Leaderboard',
+    description: metaDesc,
+    url: canonicalUrl,
+    applicationCategory: 'DeveloperApplication',
+    operatingSystem: 'macOS, Linux, Windows',
+    sameAs: ['https://github.com/makash/ccrank'],
+    creator: {
+      '@type': 'Person',
+      name: 'Akash Mahajan',
+      url: 'https://github.com/makash',
+      sameAs: [
+        'https://x.com/makash',
+        'https://www.linkedin.com/in/akashm/',
+        'https://www.youtube.com/@makash',
+        'https://github.com/makash',
+      ],
+    },
+  }).replace(/</g, '\\u003c');
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -126,9 +160,9 @@ export function layout(title: string, content: string, user: User | null = null,
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${escapeHtml(title)} | ccrank.dev</title>
   <meta name="author" content="Akash Mahajan">
-  <meta name="description" content="Install the ccrank CLI to track Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, and OpenCode token usage and see where you rank.">
+  <meta name="description" content="${escapeHtml(metaDesc)}">${robotsMeta}
   <meta property="og:title" content="${escapeHtml(title)} | ccrank.dev">
-  <meta property="og:description" content="${ogOverrides?.description ? escapeHtml(ogOverrides.description) : 'Install the ccrank CLI to track Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, and OpenCode token usage and see where you rank.'}">
+  <meta property="og:description" content="${escapeHtml(metaDesc)}">
   <meta property="og:type" content="website">
   <meta property="og:image" content="${ogOverrides?.image || 'https://imgs.kloudle.com/kloudle-customer-logos/ccrank-dev/ccrank-open-graph-image.webp'}">
   <meta property="og:image:width" content="1200">
@@ -136,33 +170,14 @@ export function layout(title: string, content: string, user: User | null = null,
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:creator" content="@makash">
   <meta name="twitter:title" content="${escapeHtml(title)} | ccrank.dev">
-  <meta name="twitter:description" content="${ogOverrides?.description ? escapeHtml(ogOverrides.description) : 'Install the ccrank CLI to track Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, and OpenCode token usage and see where you rank.'}">
+  <meta name="twitter:description" content="${escapeHtml(metaDesc)}">
   <meta name="twitter:image" content="${ogOverrides?.image || 'https://imgs.kloudle.com/kloudle-customer-logos/ccrank-dev/ccrank-open-graph-image.webp'}">
   <meta property="og:site_name" content="ccrank.dev">
-  <meta property="og:url" content="https://ccrank.dev/">
-  <link rel="canonical" href="https://ccrank.dev/">
+  <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
+  <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://ccrank.dev/llms.txt">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1f3c6;</text></svg>">
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "WebApplication",
-    "name": "AI Coding Token Leaderboard",
-    "description": "Install the ccrank CLI to track Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, and OpenCode token usage and see where you rank.",
-    "url": "https://ccrank.dev/",
-    "applicationCategory": "DeveloperApplication",
-    "creator": {
-      "@type": "Person",
-      "name": "Akash Mahajan",
-      "url": "https://github.com/makash",
-      "sameAs": [
-        "https://x.com/makash",
-        "https://www.linkedin.com/in/akashm/",
-        "https://www.youtube.com/@makash",
-        "https://github.com/makash"
-      ]
-    }
-  }
-  </script>
+  <script type="application/ld+json">${jsonLd}</script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -300,7 +315,7 @@ export function landingPage(topEntries: LeaderboardEntry[]): string {
           ccrank.dev
         </h1>
         <p class="text-xl text-gray-400 max-w-lg mx-auto leading-relaxed">
-          Track Claude, Codex, Cursor, Kimi, Grok, GLM, Pi & OpenCode tokens. Benchmark your leverage.
+          Track Claude, Codex, Cursor, Kimi, Grok, GLM, Pi, OpenCode, Muse &amp; Antigravity (AGY) tokens. Benchmark your leverage.
         </p>
         <p class="text-xs text-gray-500 mt-2">by <a href="https://x.com/makash?utm_source=ccrank&utm_medium=web&utm_campaign=hero" target="_blank" rel="noopener" class="text-gray-400 hover:text-gray-300 transition">@makash</a></p>
       </div>
@@ -330,7 +345,9 @@ export function landingPage(topEntries: LeaderboardEntry[]): string {
           View Full Leaderboard &rarr;
         </a>
       </div>
-    </div>`
+    </div>`,
+    null,
+    { canonicalPath: '/' }
   );
 }
 
@@ -353,7 +370,9 @@ export function loginPage(): string {
       </div>
 
       <a href="/" class="mt-8 text-sm text-gray-500 hover:text-gray-300 transition">&larr; Back to home</a>
-    </div>`
+    </div>`,
+    null,
+    { noIndex: true }
   );
 }
 
@@ -438,7 +457,8 @@ export function dashboardPage(user: User, stats: { total_cost: number; total_tok
         Enable Sharing
       </a>
     </div>` : ''}`,
-    user
+    user,
+    { noIndex: true }
   );
 }
 
@@ -555,8 +575,15 @@ export function leaderboardPage(
     output_ratio: 'Who gets the most output per input? Efficient prompters who let Claude do the heavy lifting.',
   };
 
+  const activeMeta = platform ? PLATFORM_META.find((p) => p.key === platform) : undefined;
+  const leaderboardTitle = activeMeta ? `${activeMeta.label} Leaderboard` : 'Leaderboard';
+  const leaderboardCanonical = activeMeta ? `/leaderboard?platform=${activeMeta.key}` : '/leaderboard';
+  const leaderboardDesc = activeMeta
+    ? `Live ${activeMeta.label} token usage and efficiency leaderboard on ccrank.dev.`
+    : undefined;
+
   return layout(
-    'Leaderboard',
+    leaderboardTitle,
     `<div class="mb-8">
       <div class="flex items-center justify-between flex-wrap gap-4">
         <div>
@@ -611,7 +638,8 @@ export function leaderboardPage(
     <div class="mt-8 text-center">
       <p class="text-sm text-gray-500">Want to join? <a href="/login" class="text-purple-400 hover:text-purple-300 transition font-medium">Continue with Google</a></p>
     </div>` : ''}`,
-    user
+    user,
+    { canonicalPath: leaderboardCanonical, description: leaderboardDesc }
   );
 }
 
@@ -798,7 +826,8 @@ export function uploadPage(user: User, message: { type: 'success' | 'error'; tex
         });
       })();
     </script>`,
-    user
+    user,
+    { noIndex: true }
   );
 }
 
@@ -857,7 +886,8 @@ export function invitesPage(user: User, codes: { code: string; used_by: string |
         : '<p class="text-gray-500 text-sm">No invite codes generated yet.</p>'
       }
     </div>`,
-    user
+    user,
+    { noIndex: true }
   );
 }
 
@@ -982,7 +1012,8 @@ export function adminPage(
         : ''
       }
     </div>`,
-    user
+    user,
+    { noIndex: true }
   );
 }
 
@@ -1102,7 +1133,8 @@ export function aboutPage(user: User | null = null): string {
         <a href="/" class="text-purple-400 hover:text-purple-300 transition">&larr; Back to home</a>
       </div>
     </div>`,
-    user
+    user,
+    { canonicalPath: '/about' }
   );
 }
 
@@ -1211,7 +1243,8 @@ export function historyPage(
         </div>`
       }
     </div>`,
-    user
+    user,
+    { canonicalPath: platform ? `/history?platform=${platform}` : '/history' }
   );
 }
 
@@ -1752,7 +1785,8 @@ export function settingsPage(
       });
     })();
     </script>`,
-    user
+    user,
+    { noIndex: true }
   );
 }
 
@@ -2113,7 +2147,11 @@ export function profilePage(
   const ogDesc = `${title.label} ranked #${stats.rank} on ccrank.dev. ${stats.days_active} days active, ${formatTokens(stats.total_tokens)} tokens. ccrank.dev is the leaderboard for AI coding power users.`;
 
   const ogImage = `https://ccrank.dev/card/${profileUser.share_slug}/image.png`;
-  return layout('Profile - ' + profileUser.display_name, content, viewer, { image: ogImage, description: ogDesc });
+  return layout('Profile - ' + profileUser.display_name, content, viewer, {
+    image: ogImage,
+    description: ogDesc,
+    canonicalPath: `/user/${profileUser.share_slug}`,
+  });
 }
 
 export function errorPage(title: string, message: string, user: User | null = null): string {
@@ -2125,6 +2163,7 @@ export function errorPage(title: string, message: string, user: User | null = nu
       <p class="text-gray-400 mb-6">${escapeHtml(message)}</p>
       <a href="/" class="text-purple-400 hover:text-purple-300 transition">Back to home</a>
     </div>`,
-    user
+    user,
+    { noIndex: true }
   );
 }
