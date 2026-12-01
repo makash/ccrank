@@ -1834,6 +1834,139 @@ app.post('/api/admin/flags/:id/dismiss', async (c) => {
   return c.json({ ok: true });
 });
 
+// ─── Discoverability (robots.txt, sitemap.xml, llms.txt) ──────────────────────
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+app.get('/robots.txt', (c) => {
+  const body = [
+    '# LLM summary: https://ccrank.dev/llms.txt',
+    'User-agent: *',
+    'Allow: /',
+    'Disallow: /admin',
+    'Disallow: /settings',
+    'Disallow: /invites',
+    'Disallow: /auth/',
+    '',
+    'Sitemap: https://ccrank.dev/sitemap.xml',
+    '',
+  ].join('\n');
+  return c.text(body, 200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  });
+});
+
+app.get('/sitemap.xml', async (c) => {
+  const urls: string[] = [
+    'https://ccrank.dev/',
+    'https://ccrank.dev/leaderboard',
+    ...PLATFORMS.map((p) => `https://ccrank.dev/leaderboard?platform=${p}`),
+    'https://ccrank.dev/analytics',
+    'https://ccrank.dev/history',
+    'https://ccrank.dev/about',
+    'https://ccrank.dev/llms.txt',
+  ];
+
+  try {
+    if (c.env?.DB) {
+      const res = await c.env.DB.prepare(
+        "SELECT share_slug FROM users WHERE sharing_enabled = 1 AND share_slug IS NOT NULL AND share_slug != '' ORDER BY share_slug"
+      ).all();
+      for (const row of (res.results || []) as Array<{ share_slug?: string }>) {
+        if (row.share_slug) {
+          urls.push(`https://ccrank.dev/user/${encodeURIComponent(row.share_slug)}`);
+        }
+      }
+    }
+  } catch {
+    // Serve static routes even if DB query is unavailable.
+  }
+
+  const items = urls.map((u) => `  <url><loc>${escapeXml(u)}</loc></url>`).join('\n');
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${items}\n</urlset>\n`;
+  return c.body(xml, 200, {
+    'Content-Type': 'application/xml; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  });
+});
+
+const LLMS_TXT = `# ccrank.dev — AI Coding Token Leaderboard
+
+> Public leaderboard and analytics for tracking AI coding agent token usage and efficiency across Claude Code, Codex CLI, Cursor, Kimi, Grok, GLM, Pi, OpenCode, Muse Code, and Antigravity (AGY).
+
+## Pages
+- [Home](https://ccrank.dev/): Overview and top podium rankings.
+- [Leaderboard](https://ccrank.dev/leaderboard): Global rankings sortable by tokens, cost, output per dollar, cache rate, and output ratio.
+- [Antigravity (AGY) Leaderboard](https://ccrank.dev/leaderboard?platform=agy): Dedicated Antigravity leaderboard.
+- [Analytics](https://ccrank.dev/analytics): Daily token consumption, cost, and platform breakdown charts.
+- [History](https://ccrank.dev/history): Historical daily, weekly, and monthly snapshots.
+- [About](https://ccrank.dev/about): Origin story and stack details.
+
+## Supported Platforms
+- \`claude\` — Claude Code & combined ccusage bucket
+- \`codex\` — OpenAI Codex CLI
+- \`kimi\` — Kimi Code
+- \`grok\` — Grok CLI
+- \`glm\` — GLM (Z Code)
+- \`pi\` — Pi coding agent
+- \`opencode\` — OpenCode
+- \`cursor\` — Cursor Agent & CLI
+- \`muse\` — Muse Code
+- \`agy\` — Antigravity (AGY)
+
+## Public JSON APIs
+- \`GET https://ccrank.dev/api/platforms\` — List of supported platform keys
+- \`GET https://ccrank.dev/api/leaderboard\` — Leaderboard JSON (supports \`?platform=<key>&sort=<tokens|cost|output_per_dollar|cache_rate|output_ratio>&view=<daily|weekly|monthly>&date=YYYY-MM-DD\`)
+
+## CLI & Source
+- [GitHub Repository](https://github.com/makash/ccrank)
+- [Full LLM Documentation](https://ccrank.dev/llms-full.txt)
+`;
+
+const LLMS_FULL_TXT = `${LLMS_TXT}
+## Platform Data Sources (ccrank-git CLI)
+| Platform | Local / Upstream Source |
+| :--- | :--- |
+| \`claude\` | \`npx ccusage@latest daily --json --by-agent\` (excluding dedicated platforms) |
+| \`codex\` | \`ccusage\` \`codex\` slices |
+| \`kimi\` | \`~/.kimi/sessions\`, \`~/.kimi-code/sessions\`, and Pi-fronted Kimi models |
+| \`grok\` | \`~/.grok/sessions\` and Pi-fronted Grok models |
+| \`glm\` | \`~/.zcode/cli/rollout\` and Pi-fronted GLM models |
+| \`pi\` | \`~/.pi/agent/sessions\` |
+| \`opencode\` | \`~/.local/share/opencode/opencode.db\` |
+| \`cursor\` | Signed-in Cursor account billed Agent + CLI usage |
+| \`muse\` | \`~/.local/share/muse/sessions\` |
+| \`agy\` | \`~/.gemini/antigravity-cli/brain\` and \`~/.gemini/antigravity/brain\` (\`transcript.jsonl\` exact token counters, counted from \`2026-11-30\` onward) |
+
+## CLI Install & Usage
+Download the latest \`ccrank-git\` release from https://github.com/makash/ccrank/releases/latest and run:
+\`\`\`bash
+ccrank-git --url https://ccrank.dev --token YOUR_TOKEN --upload-usage
+\`\`\`
+`;
+
+app.get('/llms.txt', (c) => {
+  return c.text(LLMS_TXT, 200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  });
+});
+
+app.get('/llms-full.txt', (c) => {
+  return c.text(LLMS_FULL_TXT, 200, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+  });
+});
+
 // ─── 404 ────────────────────────────────────────────────────────────────────────
 
 app.notFound((c) => {
