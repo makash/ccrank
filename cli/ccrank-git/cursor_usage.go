@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -28,19 +29,29 @@ import (
 // state.vscdb, fetches usage events from cursor.com, and uploads aggregates.
 // The Cursor session token never leaves this process.
 const (
-	cursorUsageSource = "cursor-cloud"
+	cursorUsageSource            = "cursor-cloud"
+	cursorEncryptedTokenPrefix   = "cursor-safe-"
+	cursorKeychainTimeout        = 5 * time.Second
+	cursorIncrementalOverlapDays = 2
 	// ponytail: 500×500 = 250k events, enough for current dashboard histories.
-	// Signal: "exceeded the 500-page fetch limit". Next rung: page until the
-	// newest cached date instead of refetching the whole history every run.
-	cursorUsagePageSize    = 500
-	cursorUsageMaxPages    = 500
-	cursorUsageHTTPTimeout = 120 * time.Second
+	// Signal: "exceeded the 500-page fetch limit". Normal cron runs page from the
+	// latest cached date minus overlap rather than refetching the whole history.
+	cursorUsagePageSize        = 500
+	cursorUsageMaxPages        = 500
+	cursorUsageHTTPTimeout     = 5 * time.Minute
+	cursorUsagePageTimeout     = 30 * time.Second
+	cursorUsagePageMaxAttempts = 3
 	// The dashboard 403s Go's default user-agent; tokscale uses the same browser UA.
 	cursorUsageUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-// Tests replace this with an httptest server. Production talks to cursor.com.
-var cursorUsageAPIBase = "https://cursor.com"
+// Tests replace these with fakes. Production talks to cursor.com / macOS Keychain.
+var (
+	cursorUsageAPIBase        = "https://cursor.com"
+	cursorKeychainTokenReader = readCursorAccessTokenFromKeychain
+	cursorUsageRetryBackoff   = 500 * time.Millisecond
+	cursorUsageNow            = time.Now
+)
 
 type cursorTokenUsage struct {
 	InputTokens      float64 `json:"inputTokens"`
@@ -84,20 +95,55 @@ type cursorModelUsage struct {
 }
 
 func runCursorUsage() (*pendingUsageUpload, *UsageSnapshot, error) {
-	entries, err := loadCursorUsageEntries()
+	maxima, err := loadUsageMaxima(platformCursor)
+	if err != nil {
+		return nil, nil, err
+	}
+	startMs := cursorIncrementalStartMs(maxima, cursorUsageNow())
+	entries, err := loadCursorUsageEntriesSince(startMs)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(entries) == 0 {
+		if startMs > 0 {
+			return nil, nil, errors.New("no higher Cursor usage rows found")
+		}
 		return nil, nil, errors.New("no Cursor usage found")
 	}
-	localToday := usageSnapshotForDate(entries, time.Now().UTC().Format("2006-01-02"))
+	localToday := usageSnapshotForDate(entries, cursorUsageNow().UTC().Format("2006-01-02"))
 	report := map[string]any{"type": "daily", "daily": entries}
 	pending, err := prepareUsageUpload(report, entries, platformCursor, "no higher Cursor usage rows found")
 	return pending, localToday, err
 }
 
+func cursorIncrementalStartMs(maxima map[string]map[string]any, now time.Time) int64 {
+	var latest time.Time
+	hasLatest := false
+	for date := range maxima {
+		parsed, err := time.Parse("2006-01-02", strings.TrimSpace(date))
+		if err != nil {
+			continue
+		}
+		if !hasLatest || parsed.After(latest) {
+			latest = parsed
+			hasLatest = true
+		}
+	}
+	if !hasLatest {
+		return 0
+	}
+	todayUTC := now.UTC().Truncate(24 * time.Hour)
+	if latest.After(todayUTC) {
+		latest = todayUTC
+	}
+	return latest.AddDate(0, 0, -cursorIncrementalOverlapDays).UnixMilli()
+}
+
 func loadCursorUsageEntries() ([]map[string]any, error) {
+	return loadCursorUsageEntriesSince(0)
+}
+
+func loadCursorUsageEntriesSince(startMs int64) ([]map[string]any, error) {
 	token, err := readCursorAccessToken()
 	if err != nil {
 		return nil, err
@@ -111,7 +157,7 @@ func loadCursorUsageEntries() ([]map[string]any, error) {
 		return nil, err
 	}
 
-	events, err := fetchCursorUsageEvents(cookie)
+	events, err := fetchCursorUsageEventsSince(cookie, startMs)
 	if err != nil {
 		return nil, err
 	}
@@ -119,15 +165,33 @@ func loadCursorUsageEntries() ([]map[string]any, error) {
 }
 
 func readCursorAccessToken() (string, error) {
+	if envToken := normalizeCursorAccessToken(os.Getenv("CURSOR_ACCESS_TOKEN")); envToken != "" {
+		if _, err := cursorUserIDFromAccessToken(envToken); err != nil {
+			return "", err
+		}
+		return envToken, nil
+	}
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
+
+	var encryptedDBToken bool
+	var nonJWTErr error
+
 	dbPath := cursorStateDBPathForHome(home)
 	dbToken, dbErr := readCursorAccessTokenFromDB(dbPath)
 	if dbErr == nil && dbToken != "" {
-		return dbToken, nil
+		if _, err := cursorUserIDFromAccessToken(dbToken); err == nil {
+			return dbToken, nil
+		} else if strings.HasPrefix(dbToken, cursorEncryptedTokenPrefix) {
+			encryptedDBToken = true
+		} else {
+			nonJWTErr = err
+		}
 	}
+
 	for _, path := range []string{
 		filepath.Join(home, ".config", "cursor", "auth.json"),
 		filepath.Join(home, ".cursor", "auth.json"),
@@ -140,13 +204,48 @@ func readCursorAccessToken() (string, error) {
 			return "", err
 		}
 		if token != "" {
-			return token, nil
+			if _, jwtErr := cursorUserIDFromAccessToken(token); jwtErr == nil {
+				return token, nil
+			} else if nonJWTErr == nil {
+				nonJWTErr = jwtErr
+			}
 		}
+	}
+
+	if kcToken, err := cursorKeychainTokenReader(); err == nil {
+		kcToken = normalizeCursorAccessToken(kcToken)
+		if kcToken != "" {
+			if _, jwtErr := cursorUserIDFromAccessToken(kcToken); jwtErr == nil {
+				return kcToken, nil
+			} else if nonJWTErr == nil {
+				nonJWTErr = jwtErr
+			}
+		}
+	}
+
+	if encryptedDBToken {
+		return "", errors.New("Cursor desktop access token is encrypted at rest (cursor-safe-); sign in with cursor-agent CLI or write a JWT to ~/.cursor/auth.json")
+	}
+	if nonJWTErr != nil {
+		return "", nonJWTErr
 	}
 	if dbErr != nil && !os.IsNotExist(dbErr) {
 		return "", dbErr
 	}
 	return "", nil
+}
+
+func readCursorAccessTokenFromKeychain() (string, error) {
+	if runtime.GOOS != "darwin" {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cursorKeychainTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "security", "find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", "-w").Output()
+	if err != nil {
+		return "", nil
+	}
+	return normalizeCursorAccessToken(string(out)), nil
 }
 
 func cursorStateDBPathForHome(home string) string {
@@ -265,11 +364,15 @@ func cursorUserIDFromSub(sub string) string {
 }
 
 func fetchCursorUsageEvents(sessionCookie string) ([]cursorUsageEvent, error) {
+	return fetchCursorUsageEventsSince(sessionCookie, 0)
+}
+
+func fetchCursorUsageEventsSince(sessionCookie string, startMs int64) ([]cursorUsageEvent, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cursorUsageHTTPTimeout)
 	defer cancel()
 
 	client := &http.Client{
-		Timeout: cursorUsageHTTPTimeout,
+		Timeout: cursorUsagePageTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) == 0 {
 				return nil
@@ -291,7 +394,7 @@ func fetchCursorUsageEvents(sessionCookie string) ([]cursorUsageEvent, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.New("Cursor usage fetch exceeded its time budget before the full history was collected")
 		}
-		pageEvents, advertisedTotal, err := fetchCursorUsageEventsPage(ctx, client, sessionCookie, page)
+		pageEvents, advertisedTotal, err := fetchCursorUsageEventsPage(ctx, client, sessionCookie, page, startMs)
 		if err != nil {
 			return nil, err
 		}
@@ -324,19 +427,52 @@ func fetchCursorUsageEvents(sessionCookie string) ([]cursorUsageEvent, error) {
 	return nil, fmt.Errorf("Cursor usage exceeded the %d-page fetch limit before the full history was collected", cursorUsageMaxPages)
 }
 
-func fetchCursorUsageEventsPage(ctx context.Context, client *http.Client, sessionCookie string, page int) ([]cursorUsageEvent, int, error) {
-	body, err := json.Marshal(map[string]any{
+func fetchCursorUsageEventsPage(ctx context.Context, client *http.Client, sessionCookie string, page int, startMs int64) ([]cursorUsageEvent, int, error) {
+	reqPayload := map[string]any{
 		"teamId":   0,
 		"page":     page,
 		"pageSize": cursorUsagePageSize,
-	})
+	}
+	if startMs > 0 {
+		reqPayload["startDate"] = strconv.FormatInt(startMs, 10)
+	}
+	body, err := json.Marshal(reqPayload)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(cursorUsageAPIBase, "/")+"/api/dashboard/get-filtered-usage-events", bytes.NewReader(body))
+	endpoint := strings.TrimRight(cursorUsageAPIBase, "/") + "/api/dashboard/get-filtered-usage-events"
+	var lastErr error
+	for attempt := 0; attempt < cursorUsagePageMaxAttempts; attempt++ {
+		if attempt > 0 && cursorUsageRetryBackoff > 0 {
+			timer := time.NewTimer(cursorUsageRetryBackoff * time.Duration(attempt))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, 0, ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		events, total, retryable, err := fetchCursorUsageEventsPageAttempt(ctx, client, endpoint, sessionCookie, body)
+		if err == nil {
+			return events, total, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, lastErr
+}
+
+func fetchCursorUsageEventsPageAttempt(ctx context.Context, client *http.Client, endpoint, sessionCookie string, body []byte) ([]cursorUsageEvent, int, bool, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, cursorUsagePageTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -347,13 +483,13 @@ func fetchCursorUsageEventsPage(ctx context.Context, client *http.Client, sessio
 
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, ctx.Err() == nil, err
 	}
 	defer res.Body.Close()
 
 	respBody, _ := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-		return nil, 0, errors.New("Cursor session expired; open the Cursor app, sign in, and retry")
+		return nil, 0, false, errors.New("Cursor session expired; open the Cursor app, sign in, and retry")
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(respBody))
@@ -363,21 +499,22 @@ func fetchCursorUsageEventsPage(ctx context.Context, client *http.Client, sessio
 		if msg == "" {
 			msg = res.Status
 		}
-		return nil, 0, fmt.Errorf("Cursor usage API: %s", msg)
+		retryable := res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500
+		return nil, 0, retryable, fmt.Errorf("Cursor usage API: %s", msg)
 	}
 
 	var payload cursorUsageEventsResponse
 	if err := json.Unmarshal(respBody, &payload); err != nil {
-		return nil, 0, errors.New("Cursor usage API returned invalid JSON")
+		return nil, 0, true, errors.New("Cursor usage API returned invalid JSON")
 	}
 	if payload.UsageEventsDisplay == nil || string(payload.UsageEventsDisplay) == "null" {
-		return nil, 0, errors.New("Cursor usage API returned no usageEventsDisplay array")
+		return nil, 0, false, errors.New("Cursor usage API returned no usageEventsDisplay array")
 	}
 	var events []cursorUsageEvent
 	if err := json.Unmarshal(payload.UsageEventsDisplay, &events); err != nil {
-		return nil, 0, errors.New("Cursor usage API returned invalid usageEventsDisplay")
+		return nil, 0, false, errors.New("Cursor usage API returned invalid usageEventsDisplay")
 	}
-	return events, payload.TotalUsageEventsCount, nil
+	return events, payload.TotalUsageEventsCount, false, nil
 }
 
 func aggregateCursorUsageEvents(events []cursorUsageEvent) []map[string]any {
