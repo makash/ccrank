@@ -173,11 +173,24 @@ func TestCursorUsageDedupsOverlappingPagesAndSkipsEmptyEvents(t *testing.T) {
 	}
 }
 
+func stubCursorAuthEnv(t *testing.T, keychainToken string) {
+	t.Helper()
+	t.Setenv("CURSOR_ACCESS_TOKEN", "")
+	origKeychain := cursorKeychainTokenReader
+	cursorKeychainTokenReader = func() (string, error) {
+		return keychainToken, nil
+	}
+	t.Cleanup(func() {
+		cursorKeychainTokenReader = origKeychain
+	})
+}
+
 func TestCursorUsageMissingInstallIsEmpty(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
 	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
+	stubCursorAuthEnv(t, "")
 
 	entries, err := loadCursorUsageEntries()
 	if err != nil {
@@ -304,6 +317,7 @@ func TestLoadCursorUsageEntriesFromLocalLogin(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
 	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
+	stubCursorAuthEnv(t, "")
 	seedCursorStateDB(t, home, cursorTestJWT("auth0|user_01LOCAL"))
 
 	orig := cursorUsageAPIBase
@@ -372,5 +386,183 @@ func TestUploadDedicatedPlatformHonorsExplicitSource(t *testing.T) {
 	}
 	if _, ok := payload["replace"]; ok {
 		t.Fatal("must not send replace")
+	}
+}
+
+func TestReadCursorAccessTokenFallsBackPastEncryptedDBTokenToKeychain(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
+	seedCursorStateDB(t, home, "cursor-safe-abc123")
+
+	want := cursorTestJWT("auth0|user_01KEYCHAIN")
+	stubCursorAuthEnv(t, want)
+
+	got, err := readCursorAccessToken()
+	if err != nil {
+		t.Fatalf("readCursorAccessToken() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("readCursorAccessToken() = %q, want %q", got, want)
+	}
+}
+
+func TestReadCursorAccessTokenFallsBackPastEncryptedDBTokenToAuthJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
+	seedCursorStateDB(t, home, "cursor-safe-abc123")
+	stubCursorAuthEnv(t, "")
+
+	want := cursorTestJWT("auth0|user_01JSON")
+	authPath := filepath.Join(home, ".cursor", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q}`, want)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readCursorAccessToken()
+	if err != nil {
+		t.Fatalf("readCursorAccessToken() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("readCursorAccessToken() = %q, want %q", got, want)
+	}
+}
+
+func TestReadCursorAccessTokenEncryptedDBWithoutFallbackReturnsActionableError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg-config"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData"))
+	seedCursorStateDB(t, home, "cursor-safe-abc123")
+	stubCursorAuthEnv(t, "")
+
+	_, err := readCursorAccessToken()
+	if err == nil || !strings.Contains(err.Error(), "cursor-safe-") || !strings.Contains(err.Error(), "encrypted at rest") {
+		t.Fatalf("readCursorAccessToken() error = %v, want encrypted-at-rest error", err)
+	}
+}
+
+func TestCursorIncrementalStartMsUsesTwoDayOverlapAtUTCMidnight(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 30, 0, 0, time.UTC)
+
+	if got := cursorIncrementalStartMs(nil, now); got != 0 {
+		t.Fatalf("empty maxima startMs = %d, want 0", got)
+	}
+	if got := cursorIncrementalStartMs(map[string]map[string]any{}, now); got != 0 {
+		t.Fatalf("empty map startMs = %d, want 0", got)
+	}
+
+	maxima := map[string]map[string]any{
+		"2026-11-01": {"date": "2026-11-01"},
+		"2026-11-07": {"date": "2026-11-07"},
+	}
+	wantNov := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if got := cursorIncrementalStartMs(maxima, now); got != wantNov {
+		t.Fatalf("startMs = %d, want %d (2026-11-05T00:00:00Z)", got, wantNov)
+	}
+
+	futureMaxima := map[string]map[string]any{
+		"2099-01-01": {"date": "2099-01-01"},
+	}
+	wantClamped := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if got := cursorIncrementalStartMs(futureMaxima, now); got != wantClamped {
+		t.Fatalf("clamped startMs = %d, want %d (2026-12-01T00:00:00Z)", got, wantClamped)
+	}
+}
+
+func TestFetchCursorUsageEventsSinceSendsStartDate(t *testing.T) {
+	orig := cursorUsageAPIBase
+	t.Cleanup(func() { cursorUsageAPIBase = orig })
+
+	var bodies []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"totalUsageEventsCount":0,"usageEventsDisplay":[]}`))
+	}))
+	t.Cleanup(server.Close)
+	cursorUsageAPIBase = server.URL
+
+	wantStart := int64(1793836800000)
+	if _, err := fetchCursorUsageEventsSince("user_01TEST%3A%3Afake", wantStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetchCursorUsageEventsSince("user_01TEST%3A%3Afake", 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("requests = %d, want 2", len(bodies))
+	}
+	if bodies[0]["startDate"] != "1793836800000" {
+		t.Fatalf("incremental startDate = %#v, want \"1793836800000\"", bodies[0]["startDate"])
+	}
+	if _, ok := bodies[1]["startDate"]; ok {
+		t.Fatalf("full fetch should omit startDate, got %#v", bodies[1]["startDate"])
+	}
+}
+
+func TestFetchCursorUsageEventsRetriesTransient502AndInvalidJSON(t *testing.T) {
+	origBase := cursorUsageAPIBase
+	origBackoff := cursorUsageRetryBackoff
+	cursorUsageRetryBackoff = 0
+	t.Cleanup(func() {
+		cursorUsageAPIBase = origBase
+		cursorUsageRetryBackoff = origBackoff
+	})
+
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		switch attempts {
+		case 1:
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		case 2:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>gateway timeout</html>"))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"totalUsageEventsCount":1,"usageEventsDisplay":[
+				{"timestamp":"1717200000000","model":"composer-2.5","conversationId":"a","tokenUsage":{"inputTokens":4,"outputTokens":2}}
+			]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	cursorUsageAPIBase = server.URL
+
+	events, err := fetchCursorUsageEventsSince("user_01TEST%3A%3Afake", 0)
+	if err != nil {
+		t.Fatalf("expected retries to succeed, got %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want 1", len(events))
+	}
+
+	authAttempts := 0
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authAttempts++
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	t.Cleanup(authServer.Close)
+	cursorUsageAPIBase = authServer.URL
+
+	_, err = fetchCursorUsageEventsSince("user_01TEST%3A%3Afake", 0)
+	if err == nil || !strings.Contains(err.Error(), "sign in") {
+		t.Fatalf("got %v, want sign-in error", err)
+	}
+	if authAttempts != 1 {
+		t.Fatalf("401 attempts = %d, want 1 (must not retry auth errors)", authAttempts)
 	}
 }
